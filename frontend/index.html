@@ -1321,9 +1321,11 @@
 
         // Auto-switches between local dev and the live Render backend based on
         // where this page itself is being served from — no manual toggling needed.
-        const API_URL = (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
-            ? 'http://127.0.0.1:8000'
-            : 'https://smartroadmanagement.onrender.com';
+        // Set window.SMARTROAD_API_URL before this script to point at a custom backend.
+        const API_URL = (window.SMARTROAD_API_URL || '').replace(/\/+$/, '')
+            || ((window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+                ? 'http://127.0.0.1:8000'
+                : 'https://smartroadmanagement.onrender.com');
         let currentUser = null;
         let token = localStorage.getItem('token');
         let allComplaints = [];
@@ -1344,10 +1346,22 @@
             const toast = document.createElement('div');
             const icons = {'success': 'check-circle text-green-500', 'error': 'warning-circle text-urgent', 'info': 'info text-primary'};
             toast.className = `bg-white dark:bg-darkSurface border-2 border-slate-200 dark:border-slate-700 shadow-xl rounded-xl px-4 py-3 flex items-center gap-3 transition-all duration-300 translate-x-full opacity-0 pointer-events-auto`;
-            toast.innerHTML = `<i class="ph-fill ph-${icons[type]} text-2xl"></i><span class="font-bold text-sm text-slate-900 dark:text-white">${msg}</span>`;
+            toast.innerHTML = `<i class="ph-fill ph-${icons[type] || icons.info} text-2xl"></i><span class="font-bold text-sm text-slate-900 dark:text-white">${escapeHtml(msg)}</span>`;
             container.appendChild(toast);
             requestAnimationFrame(() => toast.classList.remove('translate-x-full', 'opacity-0'));
             setTimeout(() => { toast.classList.add('translate-x-full', 'opacity-0'); setTimeout(() => toast.remove(), 300); }, 3000);
+        }
+
+        // Show the backend's own error message when it has one, instead of a generic toast.
+        async function readApiError(res, fallback) {
+            try {
+                const data = await res.json();
+                if (data && typeof data.detail === 'string' && data.detail.trim()) return data.detail;
+                if (data && Array.isArray(data.detail) && data.detail.length) {
+                    return data.detail.map(d => (d && d.msg) || String(d)).join(' ');
+                }
+            } catch (e) { /* not JSON */ }
+            return fallback;
         }
 
         function toggleElement(id) { document.getElementById(id).classList.toggle('hidden'); }
@@ -1499,7 +1513,12 @@
             try {
                 if(type === 'register') {
                     const res = await fetch(`${API_URL}/register`, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({username: u, password: p}) });
-                    if(res.ok) { showToast(t('toast_account_created'), 'success'); switchView('loginView'); } else { showToast(t('toast_registration_failed'), 'error'); }
+                    if(res.ok) {
+                        showToast(t('toast_account_created'), 'success');
+                        switchView('loginView');
+                    } else {
+                        showToast(await readApiError(res, t('toast_registration_failed')), 'error');
+                    }
                 } else {
                     const params = new URLSearchParams();
                     params.append('username', u);
@@ -1516,7 +1535,7 @@
                         localStorage.setItem('token', token); 
                         await initAuth(); 
                     } else { 
-                        showToast(t('toast_invalid_credentials'), 'error'); 
+                        showToast(await readApiError(res, t('toast_invalid_credentials')), 'error'); 
                     }
                 }
             } finally { btn.innerHTML = origText; btn.disabled = false; }
@@ -1551,6 +1570,11 @@
                 if (!res.ok) throw new Error('Backend error');
                 const data = await res.json();
                 if (data.url) {
+                    // Remember the state in this browser so the callback can
+                    // prove it belongs to this login attempt (login-CSRF defense).
+                    try {
+                        sessionStorage.setItem('smartroad_oauth_state', data.state || '');
+                    } catch (e) { /* storage unavailable; callback will reject */ }
                     // Browser navigates to Google directly from localhost:5500
                     window.location.href = data.url;
                 } else {
@@ -1578,19 +1602,36 @@
 
             const googleToken = params.get('google_token');
             const googleError = params.get('google_error');
+            const oauthState = params.get('oauth_state');
 
             // Clean the URL fragment immediately so tokens don't linger
             history.replaceState(null, '', window.location.pathname + window.location.search);
 
             if (googleToken) {
+                // Bind the callback to this browser: the state must match the
+                // value stored before we left for Google.
+                let expectedState = null;
+                try {
+                    expectedState = sessionStorage.getItem('smartroad_oauth_state');
+                    sessionStorage.removeItem('smartroad_oauth_state');
+                } catch (e) { /* storage unavailable */ }
+
+                if (!expectedState || !oauthState || expectedState !== oauthState) {
+                    showToast('Google sign-in could not be verified. Please try again.', 'error');
+                    switchView('loginView');
+                    return;
+                }
+
                 token = googleToken;
                 localStorage.setItem('token', token);
                 // Validate the token, then land on the "Report an Issue" form
                 // instead of the home landing page.
                 initAuth().then(() => {
-                    switchView('submitView');
+                    if (currentUser) {
+                        showToast('Signed in with Google!', 'success');
+                        switchView('submitView');
+                    }
                 });
-                showToast('Signed in with Google!', 'success');
                 return;
             }
 
@@ -1601,6 +1642,9 @@
                     'token_exchange_failed': 'Could not complete Google sign-in. Please try again.',
                     'google_api_error': 'Could not reach Google. Please try again.',
                     'no_email_returned': 'Your Google account did not share an email address.',
+                    'no_email_provided': 'Your Google account did not share an email address.',
+                    'invalid_state': 'Google sign-in expired. Please try again.',
+                    'account_exists_use_password': 'An account with this email already exists. Please sign in with your password.',
                 };
                 const msg = friendlyMessages[googleError] || 'Google sign-in failed. Please try again.';
                 showToast(msg, 'error');
@@ -1644,7 +1688,9 @@
             if(view === 'publicMapView') {
                 if(!publicMap) {
                     publicMap = L.map('publicMapId', {scrollWheelZoom: false}).setView([19.0760, 72.8777], 12);
-                    L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png').addTo(publicMap);
+                    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' }).addTo(publicMap);
+                    // Fallback layer so markers still appear if the cluster plugin is blocked.
+                    pMarkers.addTo(publicMap);
                     loadMarkerCluster();
                 }
                 setTimeout(() => { publicMap.invalidateSize(); loadPublicMapData(); }, 100);
@@ -1655,7 +1701,7 @@
             if(view === 'submitView') {
                 if(!submitMap) {
                     submitMap = L.map('submitMapId', {scrollWheelZoom: false}).setView([19.0760, 72.8777], 12);
-                    L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png').addTo(submitMap);
+                    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' }).addTo(submitMap);
                     sMarker = L.marker([19.0760, 72.8777], {draggable:true, icon: L.divIcon({html:'<i class="ph-fill ph-map-pin text-5xl text-accent drop-shadow-xl"></i>', iconSize:[32,32], iconAnchor:[16,32]})}).addTo(submitMap);
                     sMarker.on('dragend', async () => { await reverseGeocode(sMarker.getLatLng().lat, sMarker.getLatLng().lng); checkDuplicates(); });
                 }
@@ -1682,7 +1728,11 @@
             if(allComplaints.length === 0) { tk.innerHTML = `<span class="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-white dark:bg-darkSurface border-2 border-slate-200 dark:border-slate-700 text-primary font-bold text-sm shadow-sm"><i class="ph-bold ph-check-circle text-lg"></i> ${t('ticker_active')}</span>`; return; }
             let res = allComplaints.filter(c => c.status === 'Resolved').slice(0,5);
             if(res.length===0) res = allComplaints.slice(0,5);
-            tk.innerHTML = res.map(c => `<span class="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-white dark:bg-darkSurface border-2 border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300 shadow-sm"><span class="font-black text-slate-900 dark:text-white uppercase tracking-wider">${t(`cat_${c.category.replace(/\s+/g,'')}`)}</span> · ${c.location.split(',')[0]}</span>`).join('');
+            tk.innerHTML = res.map(c => {
+                const catKey = String(c.category || 'Other').replace(/\s+/g, '');
+                const shortLoc = String(c.location || 'Unknown location').split(',')[0];
+                return `<span class="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-white dark:bg-darkSurface border-2 border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300 shadow-sm"><span class="font-black text-slate-900 dark:text-white uppercase tracking-wider">${safeLabel('cat_', catKey)}</span> · ${escapeHtml(shortLoc)}</span>`;
+            }).join('');
         }
 
         async function loadPublicMapData() {
@@ -1692,11 +1742,16 @@
             const pF = document.getElementById('pmFilterPriority')?.value || 'All';
             
             if (sF !== 'All') {
-                const statusMap = { 'Pending': 'Pending', 'Assigned': 'Assigned', 'Resolved': 'Resolved' };
+                // The dropdown groups statuses, so send comma-separated values.
+                const statusMap = {
+                    'Pending': 'Pending,Verified',
+                    'Assigned': 'Assigned,In Progress',
+                    'Resolved': 'Resolved'
+                };
                 if (statusMap[sF]) params.append('status', statusMap[sF]);
             }
             if (pF !== 'All') {
-                const priorityMap = { 'Urgent': 'Urgent', 'Low': 'Medium' };
+                const priorityMap = { 'Urgent': 'Urgent,High', 'Low': 'Low,Medium' };
                 if (priorityMap[pF]) params.append('priority', priorityMap[pF]);
             }
             params.append('limit', '200');
@@ -1715,26 +1770,33 @@
                 let heatPoints = [];
 
                 data.forEach(c => {
-                    if(!c.lat) return;
+                    const lat = Number(c.lat);
+                    const lng = Number(c.lng);
+                    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+
+                    const category = c.category || 'Other';
+                    const status = c.status || 'Pending';
+                    const priority = c.priority || 'Medium';
+                    const safeLocation = escapeHtml(c.location || 'Unknown location');
 
                     if(isHeatmap) {
-                        let intensity = c.status==='Resolved'? 0.2 : (c.priority==='Urgent'?1.0 : 0.6);
-                        heatPoints.push([c.lat, c.lng, intensity]);
+                        let intensity = status === 'Resolved' ? 0.2 : (priority === 'Urgent' ? 1.0 : 0.6);
+                        heatPoints.push([lat, lng, intensity]);
                     } else {
-                        let icon = c.status === 'Resolved' ? iconResolved : (['Urgent','High'].includes(c.priority) && c.status !== 'Resolved' ? iconUrgent : iconPending);
+                        let icon = status === 'Resolved' ? iconResolved : (['Urgent','High'].includes(priority) ? iconUrgent : iconPending);
                         
-                        let tranCat = t(`cat_${c.category.replace(/\s+/g,'')}`);
-                        let tranPrio = t(`prio_${c.priority}`);
-                        let tranStat = t(`status_${c.status.replace(/\s+/g,'')}`);
+                        let tranCat = safeLabel('cat_', category);
+                        let tranPrio = safeLabel('prio_', priority);
+                        let tranStat = safeLabel('status_', status);
                         let viewDetails = t('view_det');
                         
-                        let m = L.marker([c.lat, c.lng], {icon}).bindPopup(`
+                        let m = L.marker([lat, lng], {icon}).bindPopup(`
                             <div class="font-sans min-w-[220px] p-2">
-                                <div class="text-[10px] font-black ${priorityColors[c.priority]} uppercase tracking-wider mb-2 bg-slate-100 dark:bg-slate-800 inline-block px-2 py-1 rounded-lg">${tranPrio}</div>
+                                <div class="text-[10px] font-black ${priorityColors[priority] || priorityColors.Medium} uppercase tracking-wider mb-2 bg-slate-100 dark:bg-slate-800 inline-block px-2 py-1 rounded-lg">${tranPrio}</div>
                                 <h4 class="font-black text-base mb-1 text-slate-900 dark:text-white">${tranCat}</h4>
-                                <div class="text-sm font-medium text-slate-600 dark:text-slate-400 mb-3 leading-snug border-l-4 border-slate-200 dark:border-slate-700 pl-3">${c.location}</div>
+                                <div class="text-sm font-medium text-slate-600 dark:text-slate-400 mb-3 leading-snug border-l-4 border-slate-200 dark:border-slate-700 pl-3">${safeLocation}</div>
                                 <div class="flex justify-between items-center border-t-2 border-slate-100 dark:border-slate-700 pt-3">
-                                    <span class="inline-block px-3 py-1 rounded-lg text-xs font-bold border-2 ${statusColors[c.status]}">${tranStat}</span>
+                                    <span class="inline-block px-3 py-1 rounded-lg text-xs font-bold border-2 ${statusColors[status] || statusColors.Pending}">${tranStat}</span>
                                     <span class="text-xs text-primary font-bold cursor-pointer hover:underline" onclick="checkAuthAndGo('loginView')">${viewDetails}</span>
                                 </div>
                             </div>
@@ -1877,26 +1939,28 @@
                     if(res.ok) {
                         const aiData = await res.json();
                         currentAiAnalysis = aiData;
+                        const aiCat = aiData.suggested_category || 'Other';
+                        const aiPrio = aiData.suggested_priority || 'Medium';
                         
                         let html = `<div class="font-black flex items-center gap-2 mb-2 text-base"><i class="ph-fill ph-sparkle text-accent text-xl"></i> ${t('ai_analysis_title')}</div>`;
-                        html += `<div class="text-sm font-medium text-slate-700 dark:text-slate-300 mb-3 leading-relaxed">${aiData.reason}</div>`;
+                        html += `<div class="text-sm font-medium text-slate-700 dark:text-slate-300 mb-3 leading-relaxed">${escapeHtml(aiData.reason || '')}</div>`;
                         
                         if(aiData.relevance === 'Unrelated') {
                             html += `<div class="text-urgent bg-red-50 dark:bg-red-900/30 p-3 rounded-lg border-2 border-red-200 dark:border-red-800 text-sm font-bold flex gap-2"><i class="ph-bold ph-warning-circle text-lg"></i> ${t('ai_unrelated')}</div>`;
                             aiResult.className = "mt-4 p-4 rounded-xl border-2 border-red-200 bg-red-50 dark:bg-red-900/10 block";
                         } else {
                             html += `<div class="flex flex-wrap gap-4 text-sm font-bold bg-white dark:bg-slate-800 p-3 rounded-lg border border-slate-100 dark:border-slate-700">
-                                        <div class="flex flex-col"><span class="text-slate-500 text-xs uppercase tracking-wider">${t('ai_detect')}</span> <span class="text-slate-900 dark:text-white text-base">${t(`cat_${aiData.suggested_category.replace(/\s+/g,'')}`)}</span></div>
-                                        <div class="flex flex-col"><span class="text-slate-500 text-xs uppercase tracking-wider">${t('ai_severity')}</span> <span class="${priorityColors[aiData.suggested_priority]} text-base">${t(`prio_${aiData.suggested_priority}`)}</span></div>
+                                        <div class="flex flex-col"><span class="text-slate-500 text-xs uppercase tracking-wider">${t('ai_detect')}</span> <span class="text-slate-900 dark:text-white text-base">${safeLabel('cat_', aiCat)}</span></div>
+                                        <div class="flex flex-col"><span class="text-slate-500 text-xs uppercase tracking-wider">${t('ai_severity')}</span> <span class="${priorityColors[aiPrio] || priorityColors.Medium} text-base">${safeLabel('prio_', aiPrio)}</span></div>
                                      </div>`;
                             aiResult.className = "mt-4 p-4 rounded-xl border-2 border-blue-200 bg-blue-50 dark:bg-blue-900/10 block";
                             
                             const catMap = Array.from(document.getElementById('subCat').options).map(o=>o.value);
-                            if(catMap.includes(aiData.suggested_category)) document.getElementById('subCat').value = aiData.suggested_category;
+                            if(catMap.includes(aiCat)) document.getElementById('subCat').value = aiCat;
                             
                             const prioMap = Array.from(document.getElementById('subPrio').options).map(o=>o.value);
-                            if(prioMap.includes(aiData.suggested_priority)) {
-                                document.getElementById('subPrio').value = aiData.suggested_priority;
+                            if(prioMap.includes(aiPrio)) {
+                                document.getElementById('subPrio').value = aiPrio;
                                 handlePriorityChange();
                             }
                             
@@ -1925,6 +1989,7 @@
 
         async function submitReport(e) {
             e.preventDefault();
+            if(!token) { showToast(t('toast_login_req'), 'error'); switchView('loginView'); return; }
             if(!selectedFile) return showToast(t('toast_img_req'), 'error');
             if(!document.getElementById('subLat').value) return showToast(t('toast_gps_req'), 'error');
             
@@ -1954,13 +2019,18 @@
                     updateUIAuth();
                     goDashboard();
                     showThankYouModal();
-                } else showToast(t('toast_net_err'), 'error');
+                } else showToast(await readApiError(res, t('toast_net_err')), 'error');
             } catch(e) { showToast(t('toast_net_err'), 'error'); } 
             finally { btn.disabled=false; btn.innerHTML = orig; }
         }
 
         let cStatus, cCat, cDept;
         async function loadDashboardData(page = 0) {
+            if (!token) return switchView('loginView');
+            if (!currentUser) {
+                await initAuth();
+                if (!currentUser) return;
+            }
             if (page === 0) currentPage = 0;
             else currentPage = page;
             
@@ -2026,7 +2096,10 @@
             
             try {
                 const res = await fetch(`${API_URL}${ep}?${params.toString()}`, { headers: {'Authorization': `Bearer ${token}`} });
-                if(res.ok) {
+                if(res.status === 401) {
+                    logout();
+                    allComplaints = [];
+                } else if(res.ok) {
                     allComplaints = await res.json();
                 } else {
                     allComplaints = []; 
@@ -2035,8 +2108,10 @@
                 allComplaints = []; 
             } finally {
                 document.getElementById('loadingDash').classList.add('hidden');
-                renderComplaints();
-                updatePagination(allComplaints.length === limit);
+                if (currentUser) {
+                    renderComplaints();
+                    updatePagination(allComplaints.length === limit);
+                }
             }
         }
 
@@ -2127,23 +2202,27 @@
                 } else {
                     document.getElementById('emptyDash').classList.add('hidden');
                     filtered.forEach(c => {
-                        const date = new Date(c.created_at).toLocaleDateString(formatLocale);
+                        const id = String(c.id || '');
+                        const date = c.created_at ? new Date(c.created_at).toLocaleDateString(formatLocale) : '-';
                         const aiBadge = c.ai_analysis ? `<span class="ml-2 text-[10px] bg-blue-100 text-blue-800 px-1.5 py-0.5 rounded font-black border border-blue-300"><i class="ph-fill ph-sparkle"></i> AI</span>` : '';
-                        
-                        let tranCat = t(`cat_${c.category.replace(/\s+/g,'')}`);
-                        let tranPrio = t(`prio_${c.priority}`);
-                        let tranStat = t(`status_${c.status.replace(/\s+/g,'')}`);
-                        let dept = c.department || `<i class="text-slate-400 font-medium">${t('unassigned')}</i>`;
+                        const category = c.category || 'Other';
+                        const priority = c.priority || 'Medium';
+                        const cStatusValue = c.status || 'Pending';
+
+                        let tranCat = safeLabel('cat_', category);
+                        let tranPrio = safeLabel('prio_', priority);
+                        let tranStat = safeLabel('status_', cStatusValue);
+                        let dept = c.department ? escapeHtml(c.department) : `<i class="text-slate-400 font-medium">${t('unassigned')}</i>`;
 
                         tBody.innerHTML += `
-                            <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors" onclick="openAdminModal('${c.id}')">
-                                <td class="px-5 py-4 border-b-2 dark:border-slate-800"><div class="font-mono text-xs text-slate-600 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 px-2 py-1 rounded inline-block mb-1 font-bold">${c.id.slice(-6)}</div><div class="text-sm font-black">${date}</div></td>
-                                <td class="px-5 py-4 border-b-2 dark:border-slate-800"><div class="font-black text-sm text-slate-900 dark:text-white flex items-center">${tranCat} ${aiBadge}</div><div class="text-xs font-medium text-slate-500 w-48 truncate mt-1">${c.location}</div></td>
-                                <td class="px-5 py-4 border-b-2 dark:border-slate-800"><span class="text-xs bg-slate-100 dark:bg-slate-800 px-3 py-1 rounded-lg font-black ${priorityColors[c.priority]} uppercase tracking-wider">${tranPrio}</span></td>
-                                <td class="px-5 py-4 border-b-2 dark:border-slate-800"><span class="px-3 py-1.5 rounded-lg text-xs font-black border-2 shadow-sm ${statusColors[c.status]}">${tranStat}</span></td>
+                            <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors" onclick="openAdminModal('${id}')">
+                                <td class="px-5 py-4 border-b-2 dark:border-slate-800"><div class="font-mono text-xs text-slate-600 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 px-2 py-1 rounded inline-block mb-1 font-bold">${escapeHtml(id.slice(-6))}</div><div class="text-sm font-black">${date}</div></td>
+                                <td class="px-5 py-4 border-b-2 dark:border-slate-800"><div class="font-black text-sm text-slate-900 dark:text-white flex items-center">${tranCat} ${aiBadge}</div><div class="text-xs font-medium text-slate-500 w-48 truncate mt-1">${escapeHtml(c.location || 'Unknown location')}</div></td>
+                                <td class="px-5 py-4 border-b-2 dark:border-slate-800"><span class="text-xs bg-slate-100 dark:bg-slate-800 px-3 py-1 rounded-lg font-black ${priorityColors[priority] || priorityColors.Medium} uppercase tracking-wider">${tranPrio}</span></td>
+                                <td class="px-5 py-4 border-b-2 dark:border-slate-800"><span class="px-3 py-1.5 rounded-lg text-xs font-black border-2 shadow-sm ${statusColors[cStatusValue] || statusColors.Pending}">${tranStat}</span></td>
                                 <td class="px-5 py-4 border-b-2 dark:border-slate-800 text-sm font-bold text-slate-800 dark:text-slate-200">${dept}</td>
                                 <td class="px-5 py-4 border-b-2 dark:border-slate-800" onclick="event.stopPropagation()">
-                                    <button onclick="openAdminModal('${c.id}')" class="px-4 py-2 bg-white dark:bg-darkSurface border-2 border-slate-200 dark:border-slate-600 hover:border-primary hover:text-primary rounded-xl text-sm font-black shadow-sm transition-colors">Manage</button>
+                                    <button onclick="openAdminModal('${id}')" class="px-4 py-2 bg-white dark:bg-darkSurface border-2 border-slate-200 dark:border-slate-600 hover:border-primary hover:text-primary rounded-xl text-sm font-black shadow-sm transition-colors">Manage</button>
                                 </td>
                             </tr>
                         `;
@@ -2163,30 +2242,34 @@
                 else {
                     document.getElementById('emptyDash').classList.add('hidden');
                     filtered.forEach(c => {
-                        const d = new Date(c.created_at).toLocaleDateString(formatLocale);
+                        const id = String(c.id || '');
+                        const d = c.created_at ? new Date(c.created_at).toLocaleDateString(formatLocale) : '-';
                         const img = c.image_base64 ? `data:image/jpeg;base64,${c.image_base64}` : '';
+                        const category = c.category || 'Other';
+                        const priority = c.priority || 'Medium';
+                        const cStatusValue = c.status || 'Pending';
                         
-                        const steps = ['Pending', 'Assigned', 'In Progress', 'Resolved'];
-                        let sIdx = steps.indexOf(c.status);
-                        let pWidth = sIdx === 3 ? 100 : (sIdx / 3) * 100;
-                        let pColor = sIdx === 3 ? 'bg-resolved' : 'bg-primary';
+                        const steps = ['Pending', 'Verified', 'Assigned', 'In Progress', 'Resolved'];
+                        let sIdx = Math.max(0, steps.indexOf(cStatusValue));
+                        let pWidth = (sIdx / (steps.length - 1)) * 100;
+                        let pColor = cStatusValue === 'Resolved' ? 'bg-resolved' : 'bg-primary';
 
-                        let tranCat = t(`cat_${c.category.replace(/\s+/g,'')}`);
-                        let tranPrio = t(`prio_${c.priority}`);
-                        let tranStat = t(`status_${c.status.replace(/\s+/g,'')}`);
+                        let tranCat = safeLabel('cat_', category);
+                        let tranPrio = safeLabel('prio_', priority);
+                        let tranStat = safeLabel('status_', cStatusValue);
 
                         grid.innerHTML += `
-                            <div class="card overflow-hidden flex flex-col cursor-pointer group" onclick="openDetailModal('${c.id}')">
+                            <div class="card overflow-hidden flex flex-col cursor-pointer group" onclick="openDetailModal('${id}')">
                                 <div class="h-48 relative overflow-hidden bg-slate-100 dark:bg-slate-800">
                                     <img src="${img}" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500">
-                                    <div class="absolute top-3 right-3 px-3 py-1.5 bg-white/95 dark:bg-darkSurface/95 backdrop-blur-sm rounded-xl text-xs font-black border-2 shadow-sm ${statusColors[c.status]}">${tranStat}</div>
+                                    <div class="absolute top-3 right-3 px-3 py-1.5 bg-white/95 dark:bg-darkSurface/95 backdrop-blur-sm rounded-xl text-xs font-black border-2 shadow-sm ${statusColors[cStatusValue] || statusColors.Pending}">${tranStat}</div>
                                 </div>
                                 <div class="p-6 flex-grow flex flex-col bg-white dark:bg-darkSurface relative">
                                     <div class="flex justify-between items-start mb-3">
                                         <h3 class="font-black text-xl leading-tight text-slate-900 dark:text-white">${tranCat}</h3>
-                                        <span class="text-[10px] font-black ${priorityColors[c.priority]} uppercase tracking-wider bg-slate-50 dark:bg-slate-800 px-2.5 py-1 rounded-lg border-2 dark:border-slate-700 shadow-sm">${tranPrio}</span>
+                                        <span class="text-[10px] font-black ${priorityColors[priority] || priorityColors.Medium} uppercase tracking-wider bg-slate-50 dark:bg-slate-800 px-2.5 py-1 rounded-lg border-2 dark:border-slate-700 shadow-sm">${tranPrio}</span>
                                     </div>
-                                    <p class="text-sm font-medium text-slate-600 dark:text-slate-400 flex items-start gap-1.5 mb-6 h-10 overflow-hidden"><i class="ph-bold ph-map-pin mt-0.5 text-slate-400"></i> <span class="line-clamp-2">${c.location}</span></p>
+                                    <p class="text-sm font-medium text-slate-600 dark:text-slate-400 flex items-start gap-1.5 mb-6 h-10 overflow-hidden"><i class="ph-bold ph-map-pin mt-0.5 text-slate-400"></i> <span class="line-clamp-2">${escapeHtml(c.location || 'Unknown location')}</span></p>
                                     
                                     <div class="mt-auto bg-slate-50 dark:bg-slate-800/50 -mx-6 -mb-6 p-5 border-t-2 border-slate-100 dark:border-slate-800">
                                         <div class="flex justify-between text-xs font-black text-slate-600 dark:text-slate-400 mb-2 uppercase tracking-wider"><span>Progress</span><span>${d}</span></div>
@@ -2208,7 +2291,7 @@
             
             const renderEmpty = (containerId) => document.getElementById(containerId).innerHTML = `<div class="absolute inset-0 flex items-center justify-center text-sm font-bold text-slate-400 bg-slate-50 dark:bg-slate-800/30 rounded-xl border-2 border-dashed dark:border-slate-700">${t('msg_no_data')}</div>`;
             
-            const sc = {}; data.forEach(c => sc[t(`status_${c.status.replace(/\s+/g,'')}`)] = (sc[t(`status_${c.status.replace(/\s+/g,'')}`)]||0)+1);
+            const sc = {}; data.forEach(c => { const k = t(`status_${String(c.status || 'Pending').replace(/\s+/g,'')}`); sc[k] = (sc[k] || 0) + 1; });
             if(cStatus) cStatus.destroy();
             if(Object.keys(sc).length === 0) renderEmpty('chartWrapper1');
             else {
@@ -2216,7 +2299,7 @@
                 cStatus = new Chart(document.getElementById('statusChart'), { type:'doughnut', data:{ labels:Object.keys(sc), datasets:[{data:Object.values(sc), backgroundColor:['#f59e0b', '#3b82f6', '#8b5cf6', '#10b981'], borderWidth:2, borderColor: document.documentElement.classList.contains('dark')?'#1e293b':'#ffffff', hoverOffset:4}] }, options:{ responsive:true, maintainAspectRatio:false, plugins:{ legend:{position:'bottom', labels:{usePointStyle:true, padding:20, font: {weight: 'bold'}}} }, cutout:'75%' } });
             }
 
-            const cc = {}; data.forEach(c => cc[t(`cat_${c.category.replace(/\s+/g,'')}`)] = (cc[t(`cat_${c.category.replace(/\s+/g,'')}`)]||0)+1);
+            const cc = {}; data.forEach(c => { const k = t(`cat_${String(c.category || 'Other').replace(/\s+/g,'')}`); cc[k] = (cc[k] || 0) + 1; });
             if(cCat) cCat.destroy();
             if(Object.keys(cc).length === 0) renderEmpty('chartWrapper2');
             else {
@@ -2250,22 +2333,27 @@
             
             let formatLocale = currentLang === 'hi' ? 'hi-IN' : (currentLang === 'te' ? 'te-IN' : 'en-US');
 
-            document.getElementById('admTextId').innerText = c.id;
-            document.getElementById('admTextUser').innerText = `${c.username}`;
-            document.getElementById('admTextDate').innerText = new Date(c.created_at).toLocaleString(formatLocale);
-            document.getElementById('admTextCat').innerText = t(`cat_${c.category.replace(/\s+/g,'')}`);
+            document.getElementById('admTextId').innerText = c.id || '-';
+            document.getElementById('admTextUser').innerText = c.username || 'Unknown';
+            document.getElementById('admTextDate').innerText = c.created_at ? new Date(c.created_at).toLocaleString(formatLocale) : '-';
+            document.getElementById('admTextCat').innerText = t(`cat_${String(c.category || 'Other').replace(/\s+/g,'')}`);
             document.getElementById('admTextDesc').innerText = c.description || t('msg_no_description');
             document.getElementById('admTextLoc').innerText = c.location || t('msg_not_available');
-            document.getElementById('admTextCoords').innerText = (c.lat && c.lng) ? `${c.lat.toFixed(5)}, ${c.lng.toFixed(5)}` : t('msg_not_available');
+            const latNum = Number(c.lat), lngNum = Number(c.lng);
+            document.getElementById('admTextCoords').innerText = (Number.isFinite(latNum) && Number.isFinite(lngNum))
+                ? `${latNum.toFixed(5)}, ${lngNum.toFixed(5)}`
+                : t('msg_not_available');
             document.getElementById('admImgPreview').src = c.image_base64 ? `data:image/jpeg;base64,${c.image_base64}` : '';
 
             const aiSec = document.getElementById('admAiSection');
             const aiCon = document.getElementById('admAiContent');
             if(c.ai_analysis) {
+                const aiCat = c.ai_analysis.suggested_category || 'Other';
+                const aiPrio = c.ai_analysis.suggested_priority || 'Medium';
                 let html = `
-                    <div class="flex justify-between border-b-2 border-blue-200 dark:border-blue-800 pb-2 mb-2"><span class="text-slate-600 dark:text-slate-400 font-bold">${t('ai_suggested_category')}</span> <span class="font-black text-slate-900 dark:text-white">${t(`cat_${c.ai_analysis.suggested_category.replace(/\s+/g,'')}`)}</span></div>
-                    <div class="flex justify-between border-b-2 border-blue-200 dark:border-blue-800 pb-2 mb-2"><span class="text-slate-600 dark:text-slate-400 font-bold">${t('ai_suggested_priority')}</span> <span class="font-black ${priorityColors[c.ai_analysis.suggested_priority]}">${t(`prio_${c.ai_analysis.suggested_priority}`)}</span></div>
-                    <div class="pt-1"><span class="text-slate-500 block text-[10px] font-black uppercase mb-1 tracking-wider">${t('ai_reason')}</span> <span class="text-xs font-bold text-slate-800 dark:text-slate-200 leading-snug block">${c.ai_analysis.reason}</span></div>
+                    <div class="flex justify-between border-b-2 border-blue-200 dark:border-blue-800 pb-2 mb-2"><span class="text-slate-600 dark:text-slate-400 font-bold">${t('ai_suggested_category')}</span> <span class="font-black text-slate-900 dark:text-white">${safeLabel('cat_', aiCat)}</span></div>
+                    <div class="flex justify-between border-b-2 border-blue-200 dark:border-blue-800 pb-2 mb-2"><span class="text-slate-600 dark:text-slate-400 font-bold">${t('ai_suggested_priority')}</span> <span class="font-black ${priorityColors[aiPrio] || priorityColors.Medium}">${safeLabel('prio_', aiPrio)}</span></div>
+                    <div class="pt-1"><span class="text-slate-500 block text-[10px] font-black uppercase mb-1 tracking-wider">${t('ai_reason')}</span> <span class="text-xs font-bold text-slate-800 dark:text-slate-200 leading-snug block">${escapeHtml(c.ai_analysis.reason || '')}</span></div>
                 `;
                 aiCon.innerHTML = html;
                 aiSec.classList.remove('hidden');
@@ -2282,22 +2370,25 @@
             document.getElementById('admStatus').value = c.status;
             document.getElementById('admPriority').value = c.priority || 'Medium';
             document.getElementById('admDept').value = c.department || '';
-            document.getElementById('admEta').value = c.expected_resolution_date ? c.expected_resolution_date.split('T')[0] : '';
+            document.getElementById('admEta').value = (typeof c.expected_resolution_date === 'string')
+                ? c.expected_resolution_date.split('T')[0]
+                : '';
             document.getElementById('admRemark').value = ''; 
             document.getElementById('admAfterImage').value = '';
             toggleAdminResolvedFields();
 
             const tView = document.getElementById('admTimelineView');
             tView.innerHTML = '';
-            if(c.timeline && c.timeline.length > 0) {
+            if(Array.isArray(c.timeline) && c.timeline.length > 0) {
                 [...c.timeline].reverse().forEach((ev, i) => {
-                    const dt = new Date(ev.timestamp).toLocaleString(formatLocale, {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'});
+                    const dt = ev.timestamp ? new Date(ev.timestamp).toLocaleString(formatLocale, {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'}) : '-';
                     const isFirst = i === 0;
+                    const evStatus = String(ev.status || 'Pending');
                     tView.innerHTML += `
                         <div class="border-l-4 ${isFirst?'border-primary':'border-slate-200 dark:border-slate-700'} pl-4 pb-5 relative">
                             <div class="absolute w-4 h-4 ${isFirst?'bg-primary':'bg-slate-300 dark:bg-slate-600'} rounded-full -left-[10px] top-1 border-4 border-white dark:border-darkSurface"></div>
-                            <div class="font-black text-slate-900 dark:text-slate-100 text-sm">${t(`status_${ev.status.replace(/\s+/g,'')}`)} <span class="text-slate-400 font-bold text-xs ml-2">${dt}</span></div>
-                            <div class="text-slate-700 dark:text-slate-300 font-medium text-sm mt-1.5 bg-slate-50 dark:bg-slate-800 p-3 rounded-xl border-2 border-slate-100 dark:border-slate-700">${ev.remark || '-'}</div>
+                            <div class="font-black text-slate-900 dark:text-slate-100 text-sm">${safeLabel('status_', evStatus)} <span class="text-slate-400 font-bold text-xs ml-2">${dt}</span></div>
+                            <div class="text-slate-700 dark:text-slate-300 font-medium text-sm mt-1.5 bg-slate-50 dark:bg-slate-800 p-3 rounded-xl border-2 border-slate-100 dark:border-slate-700">${escapeHtml(ev.remark || '-')}</div>
                         </div>
                     `;
                 });
@@ -2346,9 +2437,12 @@
                     adminModalHasUnsavedChanges = false;
                     forceCloseAdminModal(); 
                     loadDashboardData(); 
+                } else {
+                    showToast(await readApiError(res, t('toast_net_err')), 'error');
                 }
-            } catch (err) {} 
-            finally { btn.disabled = false; btn.innerHTML = orig; }
+            } catch (err) {
+                showToast(t('toast_net_err'), 'error');
+            } finally { btn.disabled = false; btn.innerHTML = orig; }
         }
 
         let activeDetailId = null;
@@ -2358,22 +2452,26 @@
             
             let formatLocale = currentLang === 'hi' ? 'hi-IN' : (currentLang === 'te' ? 'te-IN' : 'en-US');
 
-            document.getElementById('detTitle').innerHTML = `${t(`cat_${c.category.replace(/\s+/g,'')}`)} ${c.status === 'Resolved' ? '<i class="ph-fill ph-check-circle text-green-500"></i>' : ''}`;
-            document.getElementById('detId').innerText = `ID: ${c.id}`;
-            document.getElementById('detCat').innerText = t(`cat_${c.category.replace(/\s+/g,'')}`);
-            document.getElementById('detPrio').className = `font-black px-3 py-1 rounded-lg text-xs bg-slate-100 dark:bg-slate-800 uppercase tracking-wider ${priorityColors[c.priority]}`;
-            document.getElementById('detPrio').innerText = t(`prio_${c.priority}`);
-            document.getElementById('detDept').innerHTML = c.department ? `<span class="bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300 px-3 py-1 rounded-lg border-2 border-blue-200 dark:border-blue-800">${c.department}</span>` : t('await_assign');
+            const detailCategory = c.category || 'Other';
+            const detailStatus = c.status || 'Pending';
+            const detailPriority = c.priority || 'Medium';
+
+            document.getElementById('detTitle').innerHTML = `${safeLabel('cat_', detailCategory)} ${detailStatus === 'Resolved' ? '<i class="ph-fill ph-check-circle text-green-500"></i>' : ''}`;
+            document.getElementById('detId').innerText = `ID: ${c.id || '-'}`;
+            document.getElementById('detCat').innerText = t(`cat_${detailCategory.replace(/\s+/g,'')}`);
+            document.getElementById('detPrio').className = `font-black px-3 py-1 rounded-lg text-xs bg-slate-100 dark:bg-slate-800 uppercase tracking-wider ${priorityColors[detailPriority] || priorityColors.Medium}`;
+            document.getElementById('detPrio').innerText = t(`prio_${detailPriority}`);
+            document.getElementById('detDept').innerHTML = c.department ? `<span class="bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300 px-3 py-1 rounded-lg border-2 border-blue-200 dark:border-blue-800">${escapeHtml(c.department)}</span>` : t('await_assign');
             document.getElementById('detEta').innerText = c.expected_resolution_date ? new Date(c.expected_resolution_date).toLocaleDateString(formatLocale, {month:'short', day:'numeric', year:'numeric'}) : '-';
-            document.getElementById('detDesc').innerText = c.description;
-            document.getElementById('detLoc').innerText = c.location;
+            document.getElementById('detDesc').innerText = c.description || '-';
+            document.getElementById('detLoc').innerText = c.location || 'Unknown location';
             document.getElementById('detImg').src = c.image_base64 ? `data:image/jpeg;base64,${c.image_base64}` : '';
-            document.getElementById('detUpvotes').innerText = c.upvotes;
+            document.getElementById('detUpvotes').innerText = Number(c.upvotes) || 0;
             document.getElementById('detPdfBtn').onclick = () => window.open(`${API_URL}/complaints/${id}/pdf`, '_blank');
             
             const steps = ['Pending', 'Verified', 'Assigned', 'In Progress', 'Resolved'];
             const icons = ['file-text', 'check-square', 'user-circle-plus', 'wrench', 'check-circle'];
-            let sIdx = steps.indexOf(c.status);
+            let sIdx = Math.max(0, steps.indexOf(detailStatus));
             
             let tHtml = '';
             steps.forEach((s, i) => {
@@ -2385,7 +2483,7 @@
                     bgClass = 'bg-accent text-white border-accent';
                 }
                 
-                let ev = c.timeline.find(x => x.status === s);
+                let ev = Array.isArray(c.timeline) ? c.timeline.find(x => x.status === s) : null;
                 let dateStr = ev ? new Date(ev.timestamp).toLocaleDateString(formatLocale, {month:'short', day:'numeric'}) : '';
 
                 tHtml += `
@@ -2393,7 +2491,7 @@
                         <div class="w-12 h-12 mx-auto border-4 rounded-full flex items-center justify-center step-icon transition-all duration-500 relative z-10 shadow-sm ${bgClass}">
                             <i class="ph-bold ph-${icons[i]} text-xl"></i>
                         </div>
-                        <div class="text-[10px] font-black mt-3 uppercase tracking-wider text-slate-600 dark:text-slate-400">${t(`status_${s.replace(/\s+/g,'')}`)}</div>
+                        <div class="text-[10px] font-black mt-3 uppercase tracking-wider text-slate-600 dark:text-slate-400">${safeLabel('status_', s)}</div>
                         <div class="text-[10px] text-slate-500 mt-1 font-bold">${dateStr}</div>
                     </div>
                 `;
@@ -2408,12 +2506,13 @@
                 document.getElementById('detailModalInner').classList.replace('scale-95', 'scale-100');
                 if(!detailMap) {
                     detailMap = L.map('detailMapId',{zoomControl:false, scrollWheelZoom: false});
-                    L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png').addTo(detailMap);
+                    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' }).addTo(detailMap);
                     dMarker = L.marker([0,0], {icon: L.divIcon({html:'<i class="ph-fill ph-map-pin text-4xl text-primary drop-shadow-md"></i>', iconSize:[32,32], iconAnchor:[16,32]})}).addTo(detailMap);
                 }
-                if(c.lat) {
-                    detailMap.setView([c.lat, c.lng], 15);
-                    dMarker.setLatLng([c.lat, c.lng]);
+                const dLat = Number(c.lat), dLng = Number(c.lng);
+                if(Number.isFinite(dLat) && Number.isFinite(dLng)) {
+                    detailMap.setView([dLat, dLng], 15);
+                    dMarker.setLatLng([dLat, dLng]);
                     setTimeout(() => detailMap.invalidateSize(), 300);
                 }
             });
@@ -2453,11 +2552,11 @@
                                 list.innerHTML += `
                                     <div class="p-4 border-b-2 border-slate-100 dark:border-slate-700 ${bg} transition-colors">
                                         <div class="flex justify-between items-start mb-2">
-                                            <h4 class="text-sm font-black text-slate-900 dark:text-slate-100 flex items-center gap-1.5"><i class="ph-fill ph-info text-primary"></i> ${n.title}</h4>
+                                            <h4 class="text-sm font-black text-slate-900 dark:text-slate-100 flex items-center gap-1.5"><i class="ph-fill ph-info text-primary"></i> ${escapeHtml(n.title || 'Notification')}</h4>
                                             ${!n.is_read ? `<button onclick="markRead('${n.id}')" class="text-primary hover:text-blue-800 bg-blue-100 dark:bg-blue-900/40 p-1.5 rounded-lg border border-transparent hover:border-blue-300" title="${t('tooltip_mark_read')}"><i class="ph-bold ph-check text-base"></i></button>` : ''}
                                         </div>
-                                        <p class="text-xs font-medium text-slate-600 dark:text-slate-400 leading-relaxed mb-3">${n.message}</p>
-                                        <span class="text-[10px] text-slate-400 font-bold uppercase tracking-wider">${new Date(n.created_at).toLocaleString(formatLocale)}</span>
+                                        <p class="text-xs font-medium text-slate-600 dark:text-slate-400 leading-relaxed mb-3">${escapeHtml(n.message || '')}</p>
+                                        <span class="text-[10px] text-slate-400 font-bold uppercase tracking-wider">${n.created_at ? new Date(n.created_at).toLocaleString(formatLocale) : '-'}</span>
                                     </div>
                                 `;
                             });
@@ -2507,6 +2606,14 @@
             const element = document.createElement('div');
             element.textContent = String(value ?? '');
             return element.innerHTML;
+        }
+
+        // Translate a user-supplied value and escape the result before it is
+        // inserted into innerHTML. Unknown keys fall back to the raw key, so
+        // this also neutralises legacy database rows with unexpected values.
+        function safeLabel(prefix, value) {
+            const key = prefix + String(value ?? '').replace(/\s+/g, '');
+            return escapeHtml(t(key));
         }
 
         function appendMessage(role, text) {
@@ -2564,14 +2671,15 @@
             appendMessage('user', text);
             appendMessage('loading', '');
             
+            // The just-sent user message is already in the DOM, so build the
+            // history from the DOM only. Pushing it again sent it twice.
             const msgs = Array.from(document.getElementById('chatMessages').children)
                 .filter(el => el.id !== 'aiLoadingIndicator' && !el.innerText.includes('Chat cleared'))
                 .map(el => {
                     const isUser = el.classList.contains('justify-end');
                     return { role: isUser ? 'user' : 'assistant', content: el.innerText.trim() };
-                });
-
-            msgs.push({role: 'user', content: text});
+                })
+                .filter(m => m.content);
 
             try {
                 const res = await fetch(`${API_URL}/api/chat`, {

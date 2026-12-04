@@ -4,21 +4,28 @@ import certifi
 import json
 import tempfile
 import re
+import secrets
 import urllib.parse
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import List, Optional, Dict, Any, Literal
-import httpx 
+import httpx
 
-from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Form, BackgroundTasks
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Form, BackgroundTasks, Request
+from fastapi.responses import FileResponse, RedirectResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel
-from jose import JWTError, jwt
+import jwt
 from passlib.context import CryptContext
 from motor.motor_asyncio import AsyncIOMotorClient
 from bson import ObjectId
+from bson.errors import InvalidId
 from dotenv import load_dotenv
+
+# PyJWT exposes its exception base class here; keep the existing name so the
+# rest of the module's error handling stays unchanged.
+JWTError = jwt.PyJWTError
 
 # Optional imports for PDF generation
 try:
@@ -30,21 +37,84 @@ except ImportError:
 load_dotenv()
 
 # --- Configuration & Secrets ---
-SECRET_KEY = os.getenv("SECRET_KEY", "your-super-secret-key-change-this-in-production")
+BASE_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = BASE_DIR.parent
+# Works whether Render uses the repository root or the backend folder as its root directory.
+FRONTEND_INDEX_CANDIDATES = [
+    PROJECT_ROOT / "frontend" / "index.html",
+    BASE_DIR / "frontend" / "index.html",
+    BASE_DIR / "static" / "index.html",
+]
+FRONTEND_INDEX = next((p for p in FRONTEND_INDEX_CANDIDATES if p.exists()), FRONTEND_INDEX_CANDIDATES[0])
+
+DEFAULT_SECRET_KEY = "your-super-secret-key-change-this-in-production"
+SECRET_KEY = os.getenv("SECRET_KEY", "").strip() or DEFAULT_SECRET_KEY
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip('"').strip("'").strip()
+# Groq retired llama-3.3-70b-versatile on 2026-08-16 and the old vision model on 2025-04-14.
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b").strip()
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
-DB_NAME = "smartcity_roads"
+DB_NAME = os.getenv("DB_NAME", "smartcity_roads").strip() or "smartcity_roads"
+ENVIRONMENT = os.getenv("ENVIRONMENT", "production").strip().lower()
+
+# --- Allowed values (used to validate API input) ---
+ALLOWED_CATEGORIES = {
+    "Pothole", "Streetlight", "Garbage", "Water Leakage",
+    "Drainage", "Traffic Signal", "Road Damage", "Other",
+}
+ALLOWED_PRIORITIES = {"Low", "Medium", "High", "Urgent"}
+ALLOWED_STATUSES = {"Pending", "Verified", "Assigned", "In Progress", "Resolved"}
+ALLOWED_RELEVANCE = {"Relevant", "Unclear", "Unrelated"}
+ALLOWED_SEVERITY = {"Low", "Medium", "High", "Urgent"}
+
+# Refuse to start in production with a missing or placeholder key. Otherwise
+# anyone could forge login tokens and OAuth state with a publicly known secret.
+INSECURE_SECRET_KEYS = {
+    DEFAULT_SECRET_KEY,
+    "replace-with-a-long-random-string",
+    "changeme",
+    "change-me",
+}
+if ENVIRONMENT == "production" and SECRET_KEY in INSECURE_SECRET_KEYS:
+    raise RuntimeError(
+        "SECRET_KEY is missing or still set to an insecure placeholder. "
+        "Set a strong, unique SECRET_KEY in the production environment."
+    )
+if ENVIRONMENT == "production" and len(SECRET_KEY) < 32:
+    print("[STARTUP] WARNING: SECRET_KEY is shorter than 32 characters.")
 
 # --- Google OAuth Configuration ---
-GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
-GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
-GOOGLE_REDIRECT_URI = os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:8000/auth/google/callback")
-FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5500/frontend")
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+GOOGLE_REDIRECT_URI = os.getenv("GOOGLE_REDIRECT_URI", "").strip().rstrip("/")
+FRONTEND_URL = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
 
 MONGODB_URL = os.getenv("MONGODB_URI", os.getenv("MONGODB_URL", "mongodb://localhost:27017"))
 if MONGODB_URL and MONGODB_URL.startswith('"') and MONGODB_URL.endswith('"'):
     MONGODB_URL = MONGODB_URL[1:-1]
+MONGODB_URL = MONGODB_URL.strip()
+
+# --- Upload limits ---
+try:
+    MAX_UPLOAD_MB = max(1, int(os.getenv("MAX_UPLOAD_MB", "10")))
+except ValueError:
+    MAX_UPLOAD_MB = 10
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+
+# --- CORS ---
+# Never combine allow_origins=["*"] with allow_credentials=True: browsers reject that.
+DEFAULT_CORS_ORIGINS = [
+    "https://smartroadmanagement.onrender.com",
+    "https://smartroadmanagement-1.onrender.com",
+    "http://localhost:5500",
+    "http://127.0.0.1:5500",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+]
+_cors_raw = os.getenv("CORS_ORIGINS", "")
+CORS_ORIGINS = [o.strip().rstrip("/") for o in _cors_raw.split(",") if o.strip()] or DEFAULT_CORS_ORIGINS
+ALLOW_ALL_ORIGINS = "*" in CORS_ORIGINS
 
 # SWAPPED BCRYPT FOR ARGON2 TO FIX VERCEL DEPLOYMENT, NOW ADDING BCRYPT BACK FOR LEGACY SUPPORT
 pwd_context = CryptContext(schemes=["argon2", "bcrypt"], deprecated="auto")
@@ -54,18 +124,23 @@ app = FastAPI(title="SmartRoad Professional API")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], 
-    allow_credentials=True,
+    allow_origins=["*"] if ALLOW_ALL_ORIGINS else CORS_ORIGINS,
+    allow_credentials=not ALLOW_ALL_ORIGINS,
+    allow_origin_regex=None if ALLOW_ALL_ORIGINS else r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 # Database Connection safely targets a single database
-client = AsyncIOMotorClient(MONGODB_URL, tlsCAFile=certifi.where())
+_mongo_kwargs: Dict[str, Any] = {"serverSelectionTimeoutMS": 8000}
+if MONGODB_URL.startswith("mongodb+srv") or "tls=true" in MONGODB_URL.lower():
+    _mongo_kwargs["tlsCAFile"] = certifi.where()
+client = AsyncIOMotorClient(MONGODB_URL, **_mongo_kwargs)
 db = client[DB_NAME]
 users_collection = db.users
 complaints_collection = db.complaints
 notifications_collection = db.notifications
+db_connected = False
 
 class UserCreate(BaseModel):
     username: str
@@ -121,8 +196,19 @@ class ChatRequest(BaseModel):
     messages: List[ChatMessage]
     language: Literal["en", "hi", "te"] = "en"
 
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
+
 def verify_password(plain_password, hashed_password):
-    return pwd_context.verify(plain_password, hashed_password)
+    try:
+        return pwd_context.verify(plain_password, hashed_password)
+    except Exception:
+        return False
 
 def get_password_hash(password):
     return pwd_context.hash(password)
@@ -135,6 +221,72 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
         expire = datetime.now(timezone.utc) + timedelta(minutes=15)
     to_encode.update({"exp": expire})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+def resolve_frontend_url(request: Request) -> str:
+    """Return the public frontend URL, falling back to this backend's origin."""
+    if FRONTEND_URL:
+        return FRONTEND_URL
+    return str(request.base_url).rstrip("/")
+
+def resolve_google_redirect_uri(request: Request) -> str:
+    """Return the OAuth callback URL, falling back to this backend's origin."""
+    if GOOGLE_REDIRECT_URI:
+        return GOOGLE_REDIRECT_URI
+    base = str(request.base_url).rstrip("/")
+    # Render terminates TLS at its proxy; make sure Google gets an https URL.
+    if ENVIRONMENT == "production" and base.startswith("http://"):
+        base = "https://" + base[len("http://"):]
+    return f"{base}/auth/google/callback"
+
+def redirect_to_frontend(request: Request, fragment: str) -> RedirectResponse:
+    return RedirectResponse(f"{resolve_frontend_url(request)}/#{fragment}", status_code=307)
+
+def safe_username_candidate(email: str) -> str:
+    base = (email.split("@")[0] or "user").strip().lower()
+    base = re.sub(r"[^a-z0-9._-]+", "", base)[:40] or "user"
+    return base
+
+def sanitize_ai_analysis(raw: Any) -> Optional[Dict[str, Any]]:
+    """Keep only known, safe AI fields so stored analysis cannot inject HTML."""
+    if not isinstance(raw, dict):
+        return None
+
+    def clean_text(value: Any, limit: int) -> str:
+        if not isinstance(value, str):
+            return ""
+        # Strip markup; the frontend also escapes these values before rendering.
+        return re.sub(r"<[^>]*>", "", value).strip()[:limit]
+
+    def pick(value: Any, allowed: set) -> Optional[str]:
+        return value if isinstance(value, str) and value in allowed else None
+
+    return {
+        "issue_type": clean_text(raw.get("issue_type"), 120),
+        "relevance": pick(raw.get("relevance"), ALLOWED_RELEVANCE) or "Unclear",
+        "severity": pick(raw.get("severity"), ALLOWED_SEVERITY) or "Medium",
+        "reason": clean_text(raw.get("reason"), 500),
+        "suggested_category": pick(raw.get("suggested_category"), ALLOWED_CATEGORIES) or "Other",
+        "suggested_priority": pick(raw.get("suggested_priority"), ALLOWED_PRIORITIES) or "Medium",
+    }
+
+async def read_upload_as_base64(upload: Optional[UploadFile], field_name: str = "image") -> Optional[str]:
+    if upload is None:
+        return None
+    contents = await upload.read()
+    if not contents:
+        raise HTTPException(status_code=400, detail=f"{field_name} file is empty.")
+    if len(contents) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=f"{field_name} must be smaller than {MAX_UPLOAD_MB} MB.")
+    content_type = (upload.content_type or "").lower()
+    if content_type and not content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail=f"{field_name} must be an image file.")
+    return base64.b64encode(contents).decode("utf-8")
+
+def parse_object_id(value: str) -> ObjectId:
+    try:
+        return ObjectId(value)
+    except (InvalidId, TypeError):
+        raise HTTPException(status_code=400, detail="Invalid report ID.")
 
 def fix_id(document):
     if not document: return document
@@ -173,15 +325,80 @@ def cleanup_file(path: str):
     except: pass
 
 @app.on_event("startup")
-async def seed_demo_data():
+async def startup_event():
+    global db_connected
+    try:
+        await client.admin.command("ping")
+        db_connected = True
+    except Exception as exc:
+        db_connected = False
+        print(f"[STARTUP] MongoDB ping failed: {type(exc).__name__}")
+
     print(f"\n{'='*50}")
-    print(f"[STARTUP] Connected database: {DB_NAME}")
+    print(f"[STARTUP] Environment: {ENVIRONMENT}")
+    print(f"[STARTUP] Database name: {DB_NAME} ({'connected' if db_connected else 'unavailable'})")
     print(f"[STARTUP] Groq AI Integration: {'Active' if GROQ_API_KEY else 'Missing API Key'}")
+    print(f"[STARTUP] Google OAuth: {'Configured' if (GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET) else 'Not configured'}")
+    if SECRET_KEY == DEFAULT_SECRET_KEY:
+        print("[STARTUP] WARNING: SECRET_KEY is using the insecure default. Set SECRET_KEY in production.")
     print(f"{'='*50}\n")
 
-@app.get("/")
-async def root():
-    return {"message": "SmartRoad API is running successfully on Vercel!"}
+@app.get("/", include_in_schema=False)
+async def root(request: Request):
+    """Send visitors to the real frontend instead of showing raw API JSON."""
+    frontend = resolve_frontend_url(request)
+    backend_origin = str(request.base_url).rstrip("/")
+    if FRONTEND_URL and frontend != backend_origin:
+        return RedirectResponse(frontend, status_code=307)
+    if FRONTEND_INDEX.exists():
+        return FileResponse(FRONTEND_INDEX, media_type="text/html")
+    return JSONResponse({
+        "message": "SmartRoad API is running",
+        "frontend": frontend,
+        "docs": "/docs",
+        "health": "/health",
+    })
+
+@app.get("/index.html", include_in_schema=False)
+@app.get("/app", include_in_schema=False)
+async def serve_frontend():
+    if FRONTEND_INDEX.exists():
+        return FileResponse(FRONTEND_INDEX, media_type="text/html")
+    raise HTTPException(status_code=404, detail="Frontend index.html not found in this deployment.")
+
+@app.get("/api", include_in_schema=False)
+async def api_status():
+    return {"message": "SmartRoad API is running", "docs": "/docs", "health": "/health"}
+
+@app.get("/health")
+@app.get("/api/health")
+async def health():
+    """Lightweight health check for Render and uptime monitors."""
+    global db_connected
+    db_error = None
+    try:
+        await client.admin.command("ping")
+        db_connected = True
+    except Exception as exc:
+        db_connected = False
+        db_error = type(exc).__name__
+
+    payload = {
+        "status": "ok" if db_connected else "degraded",
+        "service": "smartroad-api",
+        "environment": ENVIRONMENT,
+        "database": {
+            "name": DB_NAME,
+            "connected": db_connected,
+        },
+        "ai_configured": bool(GROQ_API_KEY),
+        "google_oauth_configured": bool(GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET),
+        "frontend_configured": bool(FRONTEND_URL),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    if db_error:
+        payload["database"]["error"] = db_error
+    return payload
 
 @app.post("/api/chat")
 async def ai_chat(req: ChatRequest):
@@ -213,8 +430,8 @@ async def ai_chat(req: ChatRequest):
             resp = await client.post(
                 "https://api.groq.com/openai/v1/chat/completions",
                 headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-                json={"model": "llama-3.3-70b-versatile", "messages": messages, "temperature": 0.5, "max_tokens": 300},
-                timeout=15.0
+                json={"model": GROQ_MODEL, "messages": messages, "temperature": 0.5, "max_completion_tokens": 300},
+                timeout=20.0
             )
             resp.raise_for_status()
             data = resp.json()
@@ -239,8 +456,14 @@ async def analyze_image(file: UploadFile = File(...), current_user: dict = Depen
     
     try:
         contents = await file.read()
+        if not contents:
+            raise HTTPException(status_code=400, detail="Image file is empty.")
+        if len(contents) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"Image must be smaller than {MAX_UPLOAD_MB} MB.")
+        mime_type = (file.content_type or "image/jpeg").lower()
+        if not mime_type.startswith("image/"):
+            raise HTTPException(status_code=400, detail="Please upload a valid image file.")
         base64_image = base64.b64encode(contents).decode('utf-8')
-        mime_type = file.content_type or "image/jpeg"
         
         prompt = (
             "Analyze this user-uploaded photo for a civic road/infrastructure reporting app. "
@@ -254,7 +477,7 @@ async def analyze_image(file: UploadFile = File(...), current_user: dict = Depen
         )
 
         payload = {
-            "model": "llama-3.2-11b-vision-preview",
+            "model": GROQ_VISION_MODEL,
             "messages": [
                 {
                     "role": "user",
@@ -265,7 +488,7 @@ async def analyze_image(file: UploadFile = File(...), current_user: dict = Depen
                 }
             ],
             "response_format": {"type": "json_object"},
-            "max_tokens": 300
+            "max_completion_tokens": 300
         }
         
         async with httpx.AsyncClient() as client:
@@ -284,12 +507,18 @@ async def analyze_image(file: UploadFile = File(...), current_user: dict = Depen
                 
             return json.loads(content.strip())
             
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail="AI Analysis failed to process the image.")
 
 @app.post("/register", response_model=UserResponse)
 async def register_user(user: UserCreate):
     normalized_username = user.username.strip().lower()
+    if len(normalized_username) < 3:
+        raise HTTPException(status_code=400, detail="Username must be at least 3 characters long.")
+    if len(user.password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters long.")
     if await users_collection.find_one({"username": {"$regex": f"^{re.escape(normalized_username)}$", "$options": "i"}}):
         raise HTTPException(status_code=400, detail="Username already registered")
     
@@ -313,8 +542,16 @@ async def login(form_data: OAuth2PasswordRequestForm = Depends()):
     
     if not user:
         raise HTTPException(status_code=401, detail="Account not found. Please register first.")
-        
-    if not verify_password(form_data.password, user["hashed_password"]):
+
+    # Google-created accounts have no real password. Never allow the old
+    # (predictable) email-as-password fallback to be used.
+    if user.get("oauth_provider") == "google" and not user.get("password_login_enabled"):
+        raise HTTPException(
+            status_code=401,
+            detail="This account uses Google Sign-In. Please continue with Google."
+        )
+
+    if not verify_password(form_data.password, user.get("hashed_password", "")):
         raise HTTPException(status_code=401, detail="Incorrect password.")
     
     token = create_access_token({"sub": user["username"], "role": user["role"]}, timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
@@ -336,14 +573,23 @@ async def create_complaint(
     ai_analysis: Optional[str] = Form(None),
     current_user: dict = Depends(get_current_user)
 ):
-    image_base64 = None
-    if image:
-        image_base64 = base64.b64encode(await image.read()).decode("utf-8")
+    if lat is not None and not (-90 <= lat <= 90):
+        raise HTTPException(status_code=400, detail="Latitude must be between -90 and 90.")
+    if lng is not None and not (-180 <= lng <= 180):
+        raise HTTPException(status_code=400, detail="Longitude must be between -180 and 180.")
+    if priority not in ALLOWED_PRIORITIES:
+        raise HTTPException(status_code=400, detail="Invalid priority value.")
+    if category not in ALLOWED_CATEGORIES:
+        raise HTTPException(status_code=400, detail="Invalid category value.")
+
+    image_base64 = await read_upload_as_base64(image, "image")
         
     parsed_ai = None
     if ai_analysis:
-        try: parsed_ai = json.loads(ai_analysis)
-        except: pass
+        try:
+            parsed_ai = sanitize_ai_analysis(json.loads(ai_analysis))
+        except (ValueError, TypeError):
+            parsed_ai = None
 
     now = datetime.now(timezone.utc)
     doc = {
@@ -412,7 +658,7 @@ async def read_all_complaints(
     if priority: query["priority"] = priority
     if category: query["category"] = category
     if department:
-        if department == "exists": query["department"] = {"$exists": True, "$ne": None, "$ne": ""}
+        if department == "exists": query["department"] = {"$exists": True, "$nin": [None, ""]}
         elif department == "null": query["department"] = {"$in": [None, ""]}
         else: query["department"] = department
     if start_date or end_date:
@@ -469,9 +715,16 @@ async def update_status(
     after_image: UploadFile = File(None),
     current_user: dict = Depends(get_current_admin)
 ):
+    oid = parse_object_id(id)
+    if status not in ALLOWED_STATUSES:
+        raise HTTPException(status_code=400, detail="Invalid status value.")
+    if priority and priority not in ALLOWED_PRIORITIES:
+        raise HTTPException(status_code=400, detail="Invalid priority value.")
+
     try:
-        complaint = await complaints_collection.find_one({"_id": ObjectId(id)})
-        if not complaint: raise HTTPException(status_code=404)
+        complaint = await complaints_collection.find_one({"_id": oid})
+        if not complaint:
+            raise HTTPException(status_code=404, detail="Complaint not found")
             
         now = datetime.now(timezone.utc)
         update_data = {"status": status}
@@ -485,27 +738,33 @@ async def update_status(
             update_data["department"] = department
             if complaint.get("department") != department: changes.append(f"Department assigned to {department}")
         if eta: 
-            parsed_eta = datetime.fromisoformat(eta.replace('Z', '+00:00'))
+            try:
+                parsed_eta = datetime.fromisoformat(eta.replace('Z', '+00:00'))
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid ETA date.")
             update_data["expected_resolution_date"] = parsed_eta
-            if not complaint.get("expected_resolution_date") or complaint.get("expected_resolution_date").date() != parsed_eta.date():
+            existing_eta = complaint.get("expected_resolution_date")
+            if not hasattr(existing_eta, "date") or existing_eta.date() != parsed_eta.date():
                 changes.append(f"ETA updated to {parsed_eta.date()}")
         if status == "Resolved" and not complaint.get("resolved_at"): 
             update_data["resolved_at"] = now
             changes.append("Report resolved")
         if after_image and after_image.filename:
-            update_data["after_image_base64"] = base64.b64encode(await after_image.read()).decode("utf-8")
+            update_data["after_image_base64"] = await read_upload_as_base64(after_image, "after_image")
             changes.append("After-repair image uploaded")
             
         audit_trail = " | ".join(changes) if changes else "Report updated"
         final_remark = f"{audit_trail}. Official Note: {admin_remark}" if admin_remark else audit_trail
             
-        timeline = complaint.get("timeline", [])
+        timeline = complaint.get("timeline") or []
+        if not isinstance(timeline, list):
+            timeline = []
         timeline.append({"status": status, "timestamp": now, "remark": final_remark})
         update_data["timeline"] = timeline
         
-        await complaints_collection.update_one({"_id": ObjectId(id)}, {"$set": update_data})
+        await complaints_collection.update_one({"_id": oid}, {"$set": update_data})
         
-        if complaint.get("status") != status:
+        if complaint.get("status") != status and complaint.get("user_id"):
             await notifications_collection.insert_one({
                 "user_id": complaint["user_id"],
                 "title": f"Report Status: {status}",
@@ -515,13 +774,18 @@ async def update_status(
                 "created_at": now
             })
         
-        return fix_id(await complaints_collection.find_one({"_id": ObjectId(id)}))
-    except Exception as e:
+        return fix_id(await complaints_collection.find_one({"_id": oid}))
+    except HTTPException:
+        raise
+    except Exception:
         raise HTTPException(status_code=500, detail="Failed to update report")
 
 @app.post("/complaints/{id}/upvote")
 async def upvote_complaint(id: str, current_user: dict = Depends(get_current_user)):
-    await complaints_collection.update_one({"_id": ObjectId(id)}, {"$inc": {"upvotes": 1}})
+    oid = parse_object_id(id)
+    result = await complaints_collection.update_one({"_id": oid}, {"$inc": {"upvotes": 1}})
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Complaint not found")
     return {"status": "success"}
 
 @app.get("/notifications/")
@@ -531,109 +795,166 @@ async def get_notifications(current_user: dict = Depends(get_current_user)):
 
 @app.put("/notifications/{id}/read")
 async def mark_notification_read(id: str, current_user: dict = Depends(get_current_user)):
-    await notifications_collection.update_one({"_id": ObjectId(id), "user_id": str(current_user["_id"])}, {"$set": {"is_read": True}})
+    oid = parse_object_id(id)
+    result = await notifications_collection.update_one(
+        {"_id": oid, "user_id": str(current_user["_id"])},
+        {"$set": {"is_read": True}}
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Notification not found")
     return {"status": "success"}
 
 @app.get("/complaints/{id}/pdf")
 async def download_pdf(id: str, bg_tasks: BackgroundTasks):
+    oid = parse_object_id(id)
     try:
-        complaint = await complaints_collection.find_one({"_id": ObjectId(id)})
-        if not complaint: raise HTTPException(status_code=404, detail="Complaint not found")
-        
+        complaint = await complaints_collection.find_one({"_id": oid})
+    except Exception:
+        raise HTTPException(status_code=500, detail="Failed to load the report.")
+    if not complaint:
+        raise HTTPException(status_code=404, detail="Complaint not found")
+
+    path_qr = None
+    path_pdf = None
+    try:
         pdf = FPDF()
         pdf.add_page()
-        pdf.set_font("Arial", 'B', 20)
+        # fpdf2 only bundles the core Helvetica font (no Arial file).
+        pdf.set_font("Helvetica", 'B', 20)
         pdf.set_text_color(37, 99, 235)
         pdf.cell(0, 15, "SmartRoad Official Report", ln=True, align='C')
         pdf.ln(10)
-        
+
+        created_at = complaint.get("created_at")
+        created_label = created_at.strftime('%Y-%m-%d %H:%M') if isinstance(created_at, datetime) else str(created_at or "N/A")
+
         pdf.set_text_color(0, 0, 0)
         details = [
             ("Complaint ID:", str(complaint.get("_id"))),
-            ("Reporter:", complaint.get("username", "Unknown")),
-            ("Category:", complaint.get("category", "N/A")),
-            ("Priority:", complaint.get("priority", "N/A")),
-            ("Status:", complaint.get("status", "Unknown")),
-            ("Department:", complaint.get("department", "Not Assigned")),
-            ("Location:", complaint.get("location", "N/A")),
-            ("Coordinates:", f"{complaint.get('lat')}, {complaint.get('lng')}" if complaint.get('lat') else "N/A"),
-            ("Report Date:", complaint.get("created_at").strftime('%Y-%m-%d %H:%M') if complaint.get("created_at") else "N/A"),
+            ("Reporter:", complaint.get("username") or "Unknown"),
+            ("Category:", complaint.get("category") or "N/A"),
+            ("Priority:", complaint.get("priority") or "N/A"),
+            ("Status:", complaint.get("status") or "Unknown"),
+            ("Department:", complaint.get("department") or "Not Assigned"),
+            ("Location:", complaint.get("location") or "N/A"),
+            ("Coordinates:", f"{complaint.get('lat')}, {complaint.get('lng')}" if complaint.get('lat') is not None and complaint.get('lng') is not None else "N/A"),
+            ("Report Date:", created_label),
         ]
-        
+
         for k, v in details:
-            pdf.set_font("Arial", 'B', 11)
+            pdf.set_font("Helvetica", 'B', 11)
             pdf.cell(40, 8, k)
-            pdf.set_font("Arial", size=11)
+            pdf.set_font("Helvetica", size=11)
             pdf.cell(0, 8, str(v), ln=True)
-            
+
         pdf.ln(5)
-        pdf.set_font("Arial", 'B', 11)
+        pdf.set_font("Helvetica", 'B', 11)
         pdf.cell(0, 8, "Description:", ln=True)
-        pdf.set_font("Arial", size=11)
-        pdf.multi_cell(0, 8, complaint.get("description", ""))
-        
+        pdf.set_font("Helvetica", size=11)
+        pdf.multi_cell(0, 8, complaint.get("description") or "No description provided.")
+
         qr = qrcode.QRCode(version=1, box_size=4, border=2)
         qr.add_data(f"SmartRoad ID: {str(complaint['_id'])}")
         qr.make(fit=True)
         fd_qr, path_qr = tempfile.mkstemp(suffix=".png")
         os.close(fd_qr)
         qr.make_image(fill_color="black", back_color="white").save(path_qr)
-        
+
         pdf.ln(10)
         pdf.image(path_qr, w=30)
-        pdf.set_font("Arial", 'I', 8)
+        pdf.set_font("Helvetica", 'I', 8)
         pdf.cell(0, 5, "Scan to verify report authenticity.", ln=True)
-        
+
         fd_pdf, path_pdf = tempfile.mkstemp(suffix=".pdf")
         os.close(fd_pdf)
         pdf.output(path_pdf)
-        
+
         bg_tasks.add_task(cleanup_file, path_qr)
         bg_tasks.add_task(cleanup_file, path_pdf)
-        
+
         return FileResponse(path_pdf, filename=f"SmartRoad_{id}.pdf", media_type="application/pdf")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        if path_qr: cleanup_file(path_qr)
+        if path_pdf: cleanup_file(path_pdf)
+        raise
+    except Exception:
+        if path_qr: cleanup_file(path_qr)
+        if path_pdf: cleanup_file(path_pdf)
+        raise HTTPException(status_code=500, detail="Failed to generate the PDF report.")
 
 # ---------------------------------------------------------------------------
 # Google OAuth Endpoints
 # ---------------------------------------------------------------------------
 
+OAUTH_STATE_PURPOSE = "google_oauth"
+
+
+def create_oauth_state() -> str:
+    """Create a short-lived signed value so we can verify the callback later.
+
+    This prevents an attacker from tricking a logged-in browser into completing
+    a login flow that the attacker started (login CSRF).
+    """
+    payload = {
+        "purpose": OAUTH_STATE_PURPOSE,
+        "nonce": secrets.token_urlsafe(16),
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=10),
+    }
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def verify_oauth_state(state: Optional[str]) -> bool:
+    if not state:
+        return False
+    try:
+        payload = jwt.decode(state, SECRET_KEY, algorithms=[ALGORITHM])
+    except JWTError:
+        return False
+    return payload.get("purpose") == OAUTH_STATE_PURPOSE
+
+
+def frontend_error_redirect(request: Request, reason: str) -> RedirectResponse:
+    return redirect_to_frontend(request, f"google_error={urllib.parse.quote(reason)}")
+
+
 @app.get("/auth/google/url")
-async def google_login_url():
+async def google_login_url(request: Request):
     """Step 1 – Return the Google OAuth URL to the frontend."""
-    if not GOOGLE_CLIENT_ID:
+    if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
         raise HTTPException(
             status_code=503,
-            detail="Google OAuth is not configured. Add GOOGLE_CLIENT_ID to your .env file."
+            detail="Google OAuth is not configured. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to your .env file."
         )
+    state = create_oauth_state()
     params = {
         "client_id": GOOGLE_CLIENT_ID,
-        "redirect_uri": GOOGLE_REDIRECT_URI,
+        "redirect_uri": resolve_google_redirect_uri(request),
         "response_type": "code",
         "scope": "openid email profile",
         "access_type": "offline",
         "prompt": "select_account",       # always show account picker
+        "state": state,
     }
     auth_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params)
-    return {"url": auth_url}
+    return {"url": auth_url, "state": state}
 
 
 @app.get("/auth/google/callback")
-async def google_callback(code: str = None, error: str = None, state: str = None):
+async def google_callback(request: Request, code: str = None, error: str = None, state: str = None):
     """Step 2 – Google redirects here with ?code=… after the user consents."""
 
     # Handle user-cancelled or denied login
-    if error or not code:
-        reason = error or "access_denied"
-        return RedirectResponse(
-            f"{FRONTEND_URL}/#google_error={urllib.parse.quote(reason)}"
-        )
+    if error:
+        return frontend_error_redirect(request, error)
+    if not code:
+        return frontend_error_redirect(request, "access_denied")
 
-    if not GOOGLE_CLIENT_SECRET:
-        return RedirectResponse(
-            f"{FRONTEND_URL}/#google_error=server_misconfigured"
-        )
+    # Reject callbacks that were not started by our own /auth/google/url call.
+    if not verify_oauth_state(state):
+        return frontend_error_redirect(request, "invalid_state")
+
+    if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
+        return frontend_error_redirect(request, "server_misconfigured")
 
     # --- Exchange authorisation code for tokens ---
     try:
@@ -644,7 +965,7 @@ async def google_callback(code: str = None, error: str = None, state: str = None
                     "code": code,
                     "client_id": GOOGLE_CLIENT_ID,
                     "client_secret": GOOGLE_CLIENT_SECRET,
-                    "redirect_uri": GOOGLE_REDIRECT_URI,
+                    "redirect_uri": resolve_google_redirect_uri(request),
                     "grant_type": "authorization_code",
                 }
             )
@@ -660,52 +981,83 @@ async def google_callback(code: str = None, error: str = None, state: str = None
             user_info_resp.raise_for_status()
             user_info = user_info_resp.json()
 
-    except Exception as e:
-        return RedirectResponse(f"{FRONTEND_URL}/#google_error=token_exchange_failed")
+    except Exception:
+        return frontend_error_redirect(request, "token_exchange_failed")
 
-    email = user_info.get("email")
+    email = (user_info.get("email") or "").strip().lower()
     if not email:
-        return RedirectResponse(f"{FRONTEND_URL}/#google_error=no_email_provided")
+        return frontend_error_redirect(request, "no_email_returned")
 
     # Google provides the user's real full name — use it as the display name
-    google_display_name = user_info.get("name", "").strip()
+    google_display_name = (user_info.get("name") or "").strip()
 
-    # --- Create or fetch user in our DB ---
-    # Use the portion of the email before @ as the internal username (unique identifier)
-    username = email.split("@")[0]
-    
-    # Check if user already exists
+    # --- Find an existing account (by verified Google email first) ---
     user = await users_collection.find_one({
-        "username": {"$regex": f"^{re.escape(username)}$", "$options": "i"}
+        "email": {"$regex": f"^{re.escape(email)}$", "$options": "i"}
     })
-    
     if not user:
-        # Create a new user account linked to Google
+        username = safe_username_candidate(email)
+        user = await users_collection.find_one({
+            "username": {"$regex": f"^{re.escape(username)}$", "$options": "i"}
+        })
+
+    if user:
+        # Never let a Google login take over a password account that happens to
+        # share the same username/email. That would be an account takeover.
+        if user.get("oauth_provider") != "google":
+            return frontend_error_redirect(request, "account_exists_use_password")
+
+        # If we matched by username but the stored Google email is different,
+        # refuse instead of silently logging into somebody else's account.
+        stored_email = (user.get("email") or "").strip().lower()
+        if stored_email and stored_email != email:
+            return frontend_error_redirect(request, "account_exists_use_password")
+
+        updates = {}
+        if google_display_name:
+            updates["display_name"] = google_display_name
+        if not user.get("email"):
+            updates["email"] = email
+        if updates:
+            await users_collection.update_one({"_id": user["_id"]}, {"$set": updates})
+            user.update(updates)
+    else:
+        # --- Create a brand-new Google account ---
+        base_username = safe_username_candidate(email)
+        username = base_username
+        suffix = 1
+        while await users_collection.find_one({
+            "username": {"$regex": f"^{re.escape(username)}$", "$options": "i"}
+        }):
+            suffix += 1
+            username = f"{base_username}{suffix}"
+
         role = "admin" if await users_collection.count_documents({}) == 0 else "citizen"
         new_user = {
             "username": username,
             "display_name": google_display_name,   # Real name shown in the UI
             "email": email,
-            "hashed_password": get_password_hash(email), # Dummy hash, not used for oauth login
+            # Random, unusable password hash. Google users must sign in with Google.
+            "hashed_password": get_password_hash(secrets.token_urlsafe(32)),
+            "password_login_enabled": False,
             "role": role,
             "civic_score": 0,
             "oauth_provider": "google"
         }
         result = await users_collection.insert_one(new_user)
         user = await users_collection.find_one({"_id": result.inserted_id})
-    elif google_display_name:
-        # Always keep the display_name fresh (user may have changed their Google name)
-        await users_collection.update_one(
-            {"_id": user["_id"]},
-            {"$set": {"display_name": google_display_name}}
-        )
-        user["display_name"] = google_display_name
 
     # --- Generate App JWT Token ---
     app_token = create_access_token(
-        {"sub": user["username"], "role": user["role"]}, 
+        {"sub": user["username"], "role": user["role"]},
         timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     )
-    
-    # Redirect back to the frontend with the token in the URL fragment
-    return RedirectResponse(f"{FRONTEND_URL}/#google_token={app_token}")
+
+    # Redirect back with the token AND the state. The frontend compares this
+    # state with the value it stored in sessionStorage before leaving for
+    # Google, which binds the callback to this browser (login-CSRF defense).
+    fragment = urllib.parse.urlencode({
+        "google_token": app_token,
+        "oauth_state": state or "",
+    })
+    return redirect_to_frontend(request, fragment)
