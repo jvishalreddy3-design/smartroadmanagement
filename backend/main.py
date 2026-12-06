@@ -2,6 +2,7 @@ import os
 import asyncio
 import base64
 import certifi
+import hashlib
 import json
 import tempfile
 import re
@@ -67,6 +68,15 @@ ENVIRONMENT = os.getenv("ENVIRONMENT", "production").strip().lower()
 ADMIN_SETUP_TOKEN = os.getenv("ADMIN_SETUP_TOKEN", "").strip()
 ADMIN_SETUP_HEADER = "X-Admin-Setup-Token"
 ADMIN_SLOT_INDEX_NAME = "uniq_admin_slot"
+
+# Browsers are never given the setup token. Instead, a successful token check
+# mints a short-lived, single-use ticket. The ticket travels only in an
+# HttpOnly cookie; the OAuth state merely says that a setup attempt is in
+# progress, and the unique admin_slot index still decides the race.
+ADMIN_SETUP_COOKIE = "smartroad_admin_setup"
+ADMIN_SETUP_COOKIE_PATH = "/auth/google"
+ADMIN_SETUP_TICKET_TTL_SECONDS = 600
+ADMIN_SETUP_TICKET_COLLECTION = "admin_setup_tickets"
 
 # --- Allowed values (used to validate API input) ---
 ALLOWED_CATEGORIES = {
@@ -150,6 +160,7 @@ db = client[DB_NAME]
 users_collection = db.users
 complaints_collection = db.complaints
 notifications_collection = db.notifications
+admin_setup_tickets_collection = db[ADMIN_SETUP_TICKET_COLLECTION]
 db_connected = False
 
 class UserCreate(BaseModel):
@@ -255,6 +266,19 @@ def safe_username_candidate(email: str) -> str:
     base = (email.split("@")[0] or "user").strip().lower()
     base = re.sub(r"[^a-z0-9._-]+", "", base)[:40] or "user"
     return base
+
+
+def build_google_auth_url(request: Request, state: str) -> str:
+    params = {
+        "client_id": GOOGLE_CLIENT_ID,
+        "redirect_uri": resolve_google_redirect_uri(request),
+        "response_type": "code",
+        "scope": "openid email profile",
+        "access_type": "offline",
+        "prompt": "select_account",       # always show account picker
+        "state": state,
+    }
+    return "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params)
 
 def sanitize_ai_analysis(raw: Any) -> Optional[Dict[str, Any]]:
     """Keep only known, safe AI fields so stored analysis cannot inject HTML."""
@@ -384,6 +408,56 @@ def is_admin_slot_duplicate(exc: DuplicateKeyError) -> bool:
 
 async def admin_exists() -> bool:
     return await users_collection.count_documents({"role": "admin"}) > 0
+
+
+def hash_admin_setup_ticket(ticket: str) -> str:
+    return hashlib.sha256(ticket.encode("utf-8")).hexdigest()
+
+
+async def ensure_admin_setup_ticket_index() -> None:
+    """Create the TTL index for one-time Google setup tickets (best effort)."""
+    try:
+        await admin_setup_tickets_collection.create_index(
+            "expires_at",
+            expireAfterSeconds=0,
+            name="ttl_admin_setup_ticket",
+        )
+    except Exception as exc:
+        print(f"[ADMIN_SETUP] Could not create setup-ticket TTL index: {type(exc).__name__}")
+
+
+def google_email_is_verified(user_info: dict) -> bool:
+    """Require Google's explicit verified-email claim for admin setup."""
+    return (
+        user_info.get("verified_email") is True
+        or user_info.get("email_verified") is True
+    )
+
+
+async def claim_admin_slot_for_existing_user(user: dict) -> dict:
+    """Atomically promote an existing verified Google account to admin.
+
+    Only called after a valid, single-use setup ticket has been consumed. The
+    unique partial index still guarantees that at most one document can hold
+    admin_slot=1, even if several callbacks race.
+    """
+    if user.get("role") == "admin":
+        return user
+    if not await ensure_admin_slot_index():
+        return user
+    try:
+        result = await users_collection.update_one(
+            {"_id": user["_id"], "role": {"$ne": "admin"}},
+            {"$set": {"role": "admin", "admin_slot": 1}},
+        )
+    except DuplicateKeyError as exc:
+        if not is_admin_slot_duplicate(exc):
+            raise
+        return user
+    if result.modified_count:
+        refreshed = await users_collection.find_one({"_id": user["_id"]})
+        return refreshed or user
+    return user
 
 
 async def create_user_record(fields: Dict[str, Any], *, allow_admin_claim: bool = False) -> dict:
@@ -1064,32 +1138,186 @@ async def download_pdf(id: str, bg_tasks: BackgroundTasks):
 OAUTH_STATE_PURPOSE = "google_oauth"
 
 
-def create_oauth_state() -> str:
+def create_oauth_state(
+    *,
+    admin_setup: bool = False,
+    browser_nonce: Optional[str] = None,
+) -> str:
     """Create a short-lived signed value so we can verify the callback later.
 
     This prevents an attacker from tricking a logged-in browser into completing
-    a login flow that the attacker started (login CSRF).
+    a login flow that the attacker started (login CSRF). ``admin_setup`` only
+    marks the attempt; the actual authorization is the single-use HttpOnly
+    setup ticket checked inside the callback. ``browser_nonce`` is echoed back
+    to the frontend so it can bind the callback to the browser that started it.
     """
     payload = {
         "purpose": OAUTH_STATE_PURPOSE,
         "nonce": secrets.token_urlsafe(16),
         "exp": datetime.now(timezone.utc) + timedelta(minutes=10),
     }
+    if admin_setup:
+        payload["admin_setup"] = True
+    if browser_nonce:
+        payload["browser_nonce"] = str(browser_nonce)[:200]
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
-def verify_oauth_state(state: Optional[str]) -> bool:
+def decode_oauth_state(state: Optional[str]) -> Optional[dict]:
     if not state:
-        return False
+        return None
     try:
         payload = jwt.decode(state, SECRET_KEY, algorithms=[ALGORITHM])
     except JWTError:
-        return False
-    return payload.get("purpose") == OAUTH_STATE_PURPOSE
+        return None
+    if payload.get("purpose") != OAUTH_STATE_PURPOSE:
+        return None
+    return payload
 
 
-def frontend_error_redirect(request: Request, reason: str) -> RedirectResponse:
-    return redirect_to_frontend(request, f"google_error={urllib.parse.quote(reason)}")
+def verify_oauth_state(state: Optional[str]) -> bool:
+    return decode_oauth_state(state) is not None
+
+
+def frontend_error_redirect(
+    request: Request,
+    reason: str,
+    *,
+    clear_admin_setup_cookie: bool = False,
+) -> RedirectResponse:
+    response = redirect_to_frontend(request, f"google_error={urllib.parse.quote(reason)}")
+    if clear_admin_setup_cookie:
+        response.delete_cookie(ADMIN_SETUP_COOKIE, path=ADMIN_SETUP_COOKIE_PATH)
+    return response
+
+
+def admin_setup_cookie_secure(request: Request) -> bool:
+    return (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").lower() == "https"
+        or ENVIRONMENT == "production"
+    )
+
+
+def set_admin_setup_cookie(response, request: Request, ticket: str) -> None:
+    response.set_cookie(
+        key=ADMIN_SETUP_COOKIE,
+        value=ticket,
+        max_age=ADMIN_SETUP_TICKET_TTL_SECONDS,
+        path=ADMIN_SETUP_COOKIE_PATH,
+        httponly=True,
+        secure=admin_setup_cookie_secure(request),
+        samesite="lax",
+    )
+
+
+async def issue_admin_setup_ticket() -> str:
+    await ensure_admin_setup_ticket_index()
+    ticket = secrets.token_urlsafe(32)
+    now = datetime.now(timezone.utc)
+    await admin_setup_tickets_collection.insert_one(
+        {
+            "_id": hash_admin_setup_ticket(ticket),
+            "created_at": now,
+            "expires_at": now + timedelta(seconds=ADMIN_SETUP_TICKET_TTL_SECONDS),
+        }
+    )
+    return ticket
+
+
+async def google_admin_setup_checks(provided_token: Optional[str]) -> Optional[str]:
+    """Return an error reason, or None when the setup token gate passes."""
+    if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
+        return "google_not_configured"
+    if not ADMIN_SETUP_TOKEN:
+        return "admin_setup_disabled"
+    if await admin_exists():
+        return "admin_setup_closed"
+    if not setup_token_matches(provided_token):
+        return "admin_setup_invalid"
+    if not await ensure_admin_slot_index():
+        return "admin_setup_unavailable"
+    return None
+
+
+@app.post("/auth/google/setup")
+async def google_admin_setup(
+    request: Request,
+    x_admin_setup_token: Optional[str] = Header(default=None, alias=ADMIN_SETUP_HEADER),
+):
+    """API variant of the one-time Google first-administrator setup.
+
+    The setup token is accepted only in the X-Admin-Setup-Token header, never in
+    a URL or the frontend. It is exchanged for a short-lived, single-use ticket
+    stored as an HttpOnly cookie. The browser flow uses /auth/google/setup/start
+    instead, because a cross-site fetch cannot reliably store that cookie.
+    """
+    error = await google_admin_setup_checks(x_admin_setup_token)
+    if error:
+        status_code = {
+            "google_not_configured": 503,
+            "admin_setup_disabled": 503,
+            "admin_setup_closed": 409,
+            "admin_setup_invalid": 403,
+            "admin_setup_unavailable": 503,
+        }.get(error, 400)
+        detail = {
+            "google_not_configured": "Google OAuth is not configured. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.",
+            "admin_setup_disabled": (
+                "Initial administrator setup is not configured. "
+                "Set ADMIN_SETUP_TOKEN in the backend environment."
+            ),
+            "admin_setup_closed": "An administrator already exists. Use Google sign-in to log in.",
+            "admin_setup_invalid": "Invalid administrator setup token.",
+            "admin_setup_unavailable": "Administrator setup is temporarily unavailable. Please try again.",
+        }.get(error, "Administrator setup failed.")
+        raise HTTPException(status_code=status_code, detail=detail)
+
+    ticket = await issue_admin_setup_ticket()
+    state = create_oauth_state(admin_setup=True)
+    auth_url = build_google_auth_url(request, state)
+    response = JSONResponse(
+        {
+            "url": auth_url,
+            "state": state,
+            "expires_in": ADMIN_SETUP_TICKET_TTL_SECONDS,
+        }
+    )
+    response.headers["Cache-Control"] = "no-store"
+    set_admin_setup_cookie(response, request, ticket)
+    return response
+
+
+@app.post("/auth/google/setup/start")
+async def google_admin_setup_start(
+    request: Request,
+    token: str = Form(default=""),
+    browser_nonce: str = Form(default=""),
+):
+    """Browser entry point: top-level form POST, then redirect to Google.
+
+    A top-level navigation lets the backend set a first-party HttpOnly cookie
+    even when the frontend and API are separate sites. The setup token travels
+    in the POST body, never in a URL. The browser_nonce is signed into the OAuth
+    state and echoed back so the frontend can reject callbacks that do not
+    belong to the browser that started the flow.
+    """
+    error = await google_admin_setup_checks(token)
+    if error:
+        return redirect_to_frontend(request, f"google_error={urllib.parse.quote(error)}")
+    if not browser_nonce or len(browser_nonce) > 200:
+        return redirect_to_frontend(
+            request,
+            f"google_error={urllib.parse.quote('admin_setup_invalid')}",
+        )
+
+    ticket = await issue_admin_setup_ticket()
+    state = create_oauth_state(admin_setup=True, browser_nonce=browser_nonce)
+    auth_url = build_google_auth_url(request, state)
+    response = RedirectResponse(auth_url, status_code=303)
+    response.headers["Cache-Control"] = "no-store"
+    set_admin_setup_cookie(response, request, ticket)
+    return response
 
 
 @app.get("/auth/google/url")
@@ -1101,17 +1329,7 @@ async def google_login_url(request: Request):
             detail="Google OAuth is not configured. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to your .env file."
         )
     state = create_oauth_state()
-    params = {
-        "client_id": GOOGLE_CLIENT_ID,
-        "redirect_uri": resolve_google_redirect_uri(request),
-        "response_type": "code",
-        "scope": "openid email profile",
-        "access_type": "offline",
-        "prompt": "select_account",       # always show account picker
-        "state": state,
-    }
-    auth_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params)
-    return {"url": auth_url, "state": state}
+    return {"url": build_google_auth_url(request, state), "state": state}
 
 
 @app.get("/auth/google/callback")
@@ -1124,12 +1342,31 @@ async def google_callback(request: Request, code: str = None, error: str = None,
     if not code:
         return frontend_error_redirect(request, "access_denied")
 
-    # Reject callbacks that were not started by our own /auth/google/url call.
-    if not verify_oauth_state(state):
+    # Reject callbacks that were not started by our own OAuth call.
+    state_payload = decode_oauth_state(state)
+    if state_payload is None:
         return frontend_error_redirect(request, "invalid_state")
+    is_admin_setup = bool(state_payload.get("admin_setup"))
+    setup_browser_nonce = state_payload.get("browser_nonce") if is_admin_setup else None
 
     if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
         return frontend_error_redirect(request, "server_misconfigured")
+
+    # A setup-marked state is only useful together with the single-use,
+    # HttpOnly ticket minted by /auth/google/setup. Consume it before doing any
+    # account work so a leaked state cannot be replayed.
+    if is_admin_setup:
+        setup_ticket = request.cookies.get(ADMIN_SETUP_COOKIE)
+        if not setup_ticket:
+            return frontend_error_redirect(request, "admin_setup_expired")
+        consumed = await admin_setup_tickets_collection.delete_one(
+            {
+                "_id": hash_admin_setup_ticket(setup_ticket),
+                "expires_at": {"$gt": datetime.now(timezone.utc)},
+            }
+        )
+        if consumed.deleted_count != 1:
+            return frontend_error_redirect(request, "admin_setup_expired")
 
     # --- Exchange authorisation code for tokens ---
     try:
@@ -1166,6 +1403,15 @@ async def google_callback(request: Request, code: str = None, error: str = None,
     # Google provides the user's real full name — use it as the display name
     google_display_name = (user_info.get("name") or "").strip()
 
+    # Admin setup requires Google's explicit verified-email claim. Never rely
+    # on the email alone, and never let an unverified address claim the slot.
+    if is_admin_setup and not google_email_is_verified(user_info):
+        return frontend_error_redirect(
+            request,
+            "email_not_verified",
+            clear_admin_setup_cookie=True,
+        )
+
     # --- Find an existing account (by verified Google email first) ---
     user = await users_collection.find_one({
         "email": {"$regex": f"^{re.escape(email)}$", "$options": "i"}
@@ -1196,13 +1442,24 @@ async def google_callback(request: Request, code: str = None, error: str = None,
         if updates:
             await users_collection.update_one({"_id": user["_id"]}, {"$set": updates})
             user.update(updates)
+
+        # A verified Google account authenticated with a valid setup ticket may
+        # claim the still-empty admin slot. The unique index decides any race,
+        # so a concurrent winner leaves this account as a citizen.
+        if is_admin_setup and not await admin_exists():
+            user = await claim_admin_slot_for_existing_user(user)
     else:
         # --- Create a brand-new Google account ---
-        # While no administrator exists, public account creation is locked so a
-        # stranger cannot claim the first-admin slot through Google. Once an
-        # admin exists, Google accounts are always citizens.
-        if not await admin_exists():
-            return frontend_error_redirect(request, "admin_setup_required")
+        # Without a setup ticket, public Google account creation stays locked
+        # while no administrator exists. With a valid setup ticket, the first
+        # successful callback claims the admin slot; everyone else is a
+        # citizen, including a setup attempt that loses a race.
+        if is_admin_setup:
+            allow_admin_claim = not await admin_exists()
+        else:
+            if not await admin_exists():
+                return frontend_error_redirect(request, "admin_setup_required")
+            allow_admin_claim = False
 
         base_username = safe_username_candidate(email)
         username = base_username
@@ -1224,7 +1481,7 @@ async def google_callback(request: Request, code: str = None, error: str = None,
                 "civic_score": 0,
                 "oauth_provider": "google"
             },
-            allow_admin_claim=False,
+            allow_admin_claim=allow_admin_claim,
         )
 
     # --- Generate App JWT Token ---
@@ -1238,6 +1495,12 @@ async def google_callback(request: Request, code: str = None, error: str = None,
     # Google, which binds the callback to this browser (login-CSRF defense).
     fragment = urllib.parse.urlencode({
         "google_token": app_token,
-        "oauth_state": state or "",
+        # For setup flows, the frontend only knows the browser nonce; the full
+        # signed state never needs to be compared in the browser. Normal logins
+        # keep using the full signed state.
+        "oauth_state": setup_browser_nonce or state or "",
     })
-    return redirect_to_frontend(request, fragment)
+    response = redirect_to_frontend(request, fragment)
+    if is_admin_setup:
+        response.delete_cookie(ADMIN_SETUP_COOKIE, path=ADMIN_SETUP_COOKIE_PATH)
+    return response

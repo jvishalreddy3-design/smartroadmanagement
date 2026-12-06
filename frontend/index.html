@@ -955,6 +955,11 @@
                             <span data-i18n="auth_google">Continue with Google</span>
                             <i id="googleBtnSpinner" class="ph-bold ph-spinner-gap animate-spin text-lg hidden"></i>
                         </button>
+                        <p class="text-center text-xs mt-3">
+                            <button type="button" onclick="openAdminSetupModal()" id="adminSetupLink" class="text-slate-500 dark:text-slate-400 hover:text-primary underline underline-offset-2">
+                                First administrator setup
+                            </button>
+                        </p>
                         <p class="text-center text-sm mt-5 text-slate-600 dark:text-slate-400">
                             <span data-i18n="auth_no_account">Don't have an account?</span>
                             <button onclick="switchView('registerView')" class="text-primary font-semibold hover:underline ml-1" data-i18n="auth_link_signup">Sign up</button>
@@ -1567,6 +1572,37 @@
         </div>
     </div>
 
+    <div id="adminSetupModal" class="modal-overlay hidden flex items-center justify-center p-4 opacity-0 transition-opacity">
+        <div class="modal-panel modal-panel-sm scale-95 transition-transform">
+            <div class="modal-header">
+                <h3 class="modal-title">First administrator setup</h3>
+                <button onclick="closeModal('adminSetupModal')" class="modal-close" aria-label="Close"><i class="ph-bold ph-x text-lg"></i></button>
+            </div>
+            <div class="modal-body">
+                <p class="text-sm text-slate-600 dark:text-slate-400 leading-relaxed mb-4">
+                    Enter the one-time setup token from the backend environment, then continue with Google.
+                    Only the first verified Google account can become administrator. The token is sent once
+                    to the backend over HTTPS and is never stored in the browser or placed in a URL.
+                </p>
+                <form id="adminSetupForm" onsubmit="return handleAdminGoogleSetup(event)" method="post" class="form-stack">
+                    <div class="field">
+                        <label class="field-label" for="adminSetupTokenInput">Administrator setup token</label>
+                        <input type="password" id="adminSetupTokenInput" name="token" class="input-field" autocomplete="off" spellcheck="false" required placeholder="Paste the one-time setup token">
+                    </div>
+                    <input type="hidden" id="adminSetupNonce" name="browser_nonce" value="">
+                    <p id="adminSetupError" class="text-sm text-urgent hidden" role="alert"></p>
+                    <button type="submit" id="adminSetupGoogleBtn" class="btn btn-primary btn-block">
+                        Continue with Google
+                    </button>
+                </form>
+                <div class="auth-footnote mt-4">
+                    <i class="ph-bold ph-shield-check"></i>
+                    <span>This path closes automatically once an administrator exists.</span>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <div id="thankYouModal" class="modal-overlay hidden flex items-center justify-center p-4 opacity-0 transition-opacity">
         <div class="modal-panel modal-panel-sm scale-95 transition-transform text-center p-8">
             <div class="w-14 h-14 mx-auto rounded-full bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 flex items-center justify-center mb-4 border border-teal-200 dark:border-teal-800">
@@ -1940,6 +1976,10 @@
             // Handle Google OAuth redirect callback (#google_token or #google_error)
             handleGoogleOAuthCallback();
             initDemoCarousel();
+            // Default action for the admin setup form. The submit handler sets
+            // it too, but this keeps the endpoint explicit in the markup flow.
+            const adminSetupForm = document.getElementById('adminSetupForm');
+            if (adminSetupForm) adminSetupForm.action = `${API_URL}/auth/google/setup/start`;
         });
 
         // ---- Homepage product demo carousel ----
@@ -2222,6 +2262,64 @@
          * browser to hit localhost:8000 before Google, making Google detect
          * app_domain=localhost:8000, which was NOT in the JS origins list.
          */
+        function openAdminSetupModal() {
+            const modal = document.getElementById('adminSetupModal');
+            if (!modal) return;
+            const input = document.getElementById('adminSetupTokenInput');
+            const btn = document.getElementById('adminSetupGoogleBtn');
+            const err = document.getElementById('adminSetupError');
+            if (input) input.value = '';
+            if (btn) btn.disabled = false;
+            if (err) { err.textContent = ''; err.classList.add('hidden'); }
+            modal.classList.remove('hidden');
+            requestAnimationFrame(() => {
+                modal.classList.remove('opacity-0');
+                const panel = modal.children[0];
+                if (panel) { panel.classList.remove('scale-95'); panel.classList.add('scale-100'); }
+                if (input) input.focus();
+            });
+        }
+
+        function makeAdminSetupNonce() {
+            try {
+                if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+                    return window.crypto.randomUUID();
+                }
+                if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+                    const bytes = new Uint8Array(16);
+                    window.crypto.getRandomValues(bytes);
+                    return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+                }
+            } catch (e) { /* fall through to a non-cryptographic value */ }
+            return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+        }
+
+        function handleAdminGoogleSetup(event) {
+            const form = document.getElementById('adminSetupForm');
+            const input = document.getElementById('adminSetupTokenInput');
+            const btn = document.getElementById('adminSetupGoogleBtn');
+            const err = document.getElementById('adminSetupError');
+            const nonceInput = document.getElementById('adminSetupNonce');
+            const setupToken = (input && input.value ? input.value : '').trim();
+            if (!setupToken) {
+                event.preventDefault();
+                if (err) { err.textContent = 'Enter the administrator setup token.'; err.classList.remove('hidden'); }
+                return false;
+            }
+            if (err) { err.textContent = ''; err.classList.add('hidden'); }
+
+            // A top-level form POST lets the API set a first-party HttpOnly
+            // ticket cookie even though the frontend and API are separate
+            // sites. The token is sent in the request body, never a URL or
+            // browser storage. The nonce binds the callback to this browser.
+            const nonce = makeAdminSetupNonce();
+            if (nonceInput) nonceInput.value = nonce;
+            try { sessionStorage.setItem('smartroad_oauth_state', nonce); } catch (e) { /* callback fails closed */ }
+            if (form) form.action = `${API_URL}/auth/google/setup/start`;
+            if (btn) btn.disabled = true;
+            return true;
+        }
+
         async function handleGoogleLogin() {
             const btn = document.getElementById('googleLoginBtn');
             const spinner = document.getElementById('googleBtnSpinner');
@@ -2292,8 +2390,13 @@
                 // instead of the home landing page.
                 initAuth().then(() => {
                     if (currentUser) {
-                        showToast('Signed in with Google!', 'success');
-                        switchView('submitView');
+                        if (currentUser.role === 'admin') {
+                            showToast('Administrator account ready.', 'success');
+                            switchView('adminDashView');
+                        } else {
+                            showToast('Signed in with Google!', 'success');
+                            switchView('submitView');
+                        }
                     }
                 });
                 return;
@@ -2310,6 +2413,13 @@
                     'invalid_state': 'Google sign-in expired. Please try again.',
                     'account_exists_use_password': 'An account with this email already exists. Please sign in with your password.',
                     'admin_setup_required': 'The first administrator has not been set up yet. Public account creation is temporarily locked.',
+                    'admin_setup_expired': 'The administrator setup link expired or was already used. Start the setup again.',
+                    'email_not_verified': 'Google did not confirm a verified email address for this account. Administrator setup requires a verified Google email.',
+                    'admin_setup_disabled': 'Administrator setup is not configured. Set ADMIN_SETUP_TOKEN in the backend environment.',
+                    'admin_setup_closed': 'An administrator already exists. Use Google sign-in to log in.',
+                    'admin_setup_invalid': 'Invalid administrator setup token.',
+                    'admin_setup_unavailable': 'Administrator setup is temporarily unavailable. Please try again.',
+                    'google_not_configured': 'Google login is not set up yet. Contact support.',
                 };
                 const msg = friendlyMessages[googleError] || 'Google sign-in failed. Please try again.';
                 showToast(msg, 'error');
