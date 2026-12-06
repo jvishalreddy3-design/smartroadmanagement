@@ -537,6 +537,10 @@ async def health():
         # True once the unique partial admin-slot index is in place. Operators
         # can confirm this over HTTP before clearing the database.
         "index_ready": bool(index_ready),
+        # Whether a setup token is configured, never the token itself. A reset
+        # must not proceed while this is false, or no one could create the
+        # first administrator afterwards.
+        "token_configured": bool(ADMIN_SETUP_TOKEN),
     }
     return payload
 
