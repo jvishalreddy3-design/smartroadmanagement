@@ -1,4 +1,5 @@
 import os
+import asyncio
 import base64
 import certifi
 import json
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import List, Optional, Dict, Any, Literal
 import httpx
 
-from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Form, BackgroundTasks, Request
+from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Form, BackgroundTasks, Request, Header
 from fastapi.responses import FileResponse, RedirectResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
@@ -21,6 +22,7 @@ from passlib.context import CryptContext
 from motor.motor_asyncio import AsyncIOMotorClient
 from bson import ObjectId
 from bson.errors import InvalidId
+from pymongo.errors import DuplicateKeyError
 from dotenv import load_dotenv
 
 # PyJWT exposes its exception base class here; keep the existing name so the
@@ -57,6 +59,14 @@ ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
 DB_NAME = os.getenv("DB_NAME", "smartcity_roads").strip() or "smartcity_roads"
 ENVIRONMENT = os.getenv("ENVIRONMENT", "production").strip().lower()
+
+# One-time secret for creating the first administrator. While the users
+# collection has no admin, registration is locked unless this token is sent in
+# the X-Admin-Setup-Token header. Remove it from the environment after the first
+# administrator has been created. Never expose it in the frontend or in logs.
+ADMIN_SETUP_TOKEN = os.getenv("ADMIN_SETUP_TOKEN", "").strip()
+ADMIN_SETUP_HEADER = "X-Admin-Setup-Token"
+ADMIN_SLOT_INDEX_NAME = "uniq_admin_slot"
 
 # --- Allowed values (used to validate API input) ---
 ALLOWED_CATEGORIES = {
@@ -319,6 +329,95 @@ async def get_current_admin(current_user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=403, detail="Not enough privileges")
     return current_user
 
+# --- First-administrator setup ------------------------------------------------
+_admin_slot_index_ready = False
+_admin_slot_index_lock = asyncio.Lock()
+
+
+async def ensure_admin_slot_index() -> bool:
+    """Create the unique partial index that makes the admin slot atomic.
+
+    Only documents with admin_slot == 1 participate, so ordinary citizen
+    accounts are unaffected. The index survives deleteMany({}) and therefore
+    keeps the admin slot unique across a database reset.
+    """
+    global _admin_slot_index_ready
+    if _admin_slot_index_ready:
+        return True
+    async with _admin_slot_index_lock:
+        if _admin_slot_index_ready:
+            return True
+        try:
+            await users_collection.create_index(
+                [("admin_slot", 1)],
+                name=ADMIN_SLOT_INDEX_NAME,
+                unique=True,
+                partialFilterExpression={"admin_slot": 1},
+            )
+            _admin_slot_index_ready = True
+        except Exception as exc:
+            print(f"[ADMIN_SETUP] Could not create admin slot index: {type(exc).__name__}")
+            return False
+    return True
+
+
+def setup_token_matches(provided: Optional[str]) -> bool:
+    """Constant-time comparison of the one-time admin setup token."""
+    if not ADMIN_SETUP_TOKEN or not provided:
+        return False
+    try:
+        return secrets.compare_digest(
+            provided.encode("utf-8"), ADMIN_SETUP_TOKEN.encode("utf-8")
+        )
+    except Exception:
+        return False
+
+
+def is_admin_slot_duplicate(exc: DuplicateKeyError) -> bool:
+    details = getattr(exc, "details", None) or {}
+    if "admin_slot" in (details.get("keyPattern") or {}):
+        return True
+    if "admin_slot" in (details.get("keyValue") or {}):
+        return True
+    return "admin_slot" in str(exc)
+
+
+async def admin_exists() -> bool:
+    return await users_collection.count_documents({"role": "admin"}) > 0
+
+
+async def create_user_record(fields: Dict[str, Any], *, allow_admin_claim: bool = False) -> dict:
+    """Insert a new user and return the stored document.
+
+    Ordinary callers pass allow_admin_claim=False and always become citizens.
+    When allow_admin_claim is true the caller has already proved possession of
+    ADMIN_SETUP_TOKEN. The unique partial index on admin_slot decides the race:
+    exactly one insert can store admin_slot=1; every other insert becomes a
+    citizen.
+    """
+    if not allow_admin_claim:
+        document = dict(fields, role="citizen")
+        result = await users_collection.insert_one(document)
+        return await users_collection.find_one({"_id": result.inserted_id})
+
+    if not await ensure_admin_slot_index():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Administrator setup is temporarily unavailable. Please try again.",
+        )
+
+    try:
+        result = await users_collection.insert_one(dict(fields, role="admin", admin_slot=1))
+        return await users_collection.find_one({"_id": result.inserted_id})
+    except DuplicateKeyError as exc:
+        if not is_admin_slot_duplicate(exc):
+            raise
+        # Another request won the single admin slot. This request becomes a
+        # normal citizen account instead.
+        document = dict(fields, role="citizen")
+        result = await users_collection.insert_one(document)
+        return await users_collection.find_one({"_id": result.inserted_id})
+
 def cleanup_file(path: str):
     try:
         if os.path.exists(path): os.remove(path)
@@ -341,6 +440,22 @@ async def startup_event():
     print(f"[STARTUP] Google OAuth: {'Configured' if (GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET) else 'Not configured'}")
     if SECRET_KEY == DEFAULT_SECRET_KEY:
         print("[STARTUP] WARNING: SECRET_KEY is using the insecure default. Set SECRET_KEY in production.")
+    if db_connected:
+        index_ok = await ensure_admin_slot_index()
+        print(f"[STARTUP] Admin slot index: {'ready' if index_ok else 'unavailable'}")
+        try:
+            has_admin = await admin_exists()
+        except Exception as exc:
+            has_admin = None
+            print(f"[STARTUP] Could not check administrator status: {type(exc).__name__}")
+        if has_admin is True:
+            print("[STARTUP] Administrator: exists. Public registration is open.")
+            if ADMIN_SETUP_TOKEN:
+                print("[STARTUP] NOTE: ADMIN_SETUP_TOKEN is still set. Remove it now that an administrator exists.")
+        elif has_admin is False:
+            print("[STARTUP] Administrator: none. Registration is locked until ADMIN_SETUP_TOKEN is used.")
+        if ADMIN_SETUP_TOKEN and len(ADMIN_SETUP_TOKEN) < 24:
+            print("[STARTUP] WARNING: ADMIN_SETUP_TOKEN is shorter than 24 characters.")
     print(f"{'='*50}\n")
 
 @app.get("/", include_in_schema=False)
@@ -398,6 +513,31 @@ async def health():
     }
     if db_error:
         payload["database"]["error"] = db_error
+
+    # Expose only the coarse setup state. This lets the operator confirm that
+    # the race-safe first-admin code is live before clearing the database.
+    admin_state = None
+    index_ready = False
+    if db_connected:
+        try:
+            admin_state = await admin_exists()
+        except Exception:
+            admin_state = None
+        try:
+            index_ready = await ensure_admin_slot_index()
+        except Exception:
+            index_ready = False
+    payload["admin_setup"] = {
+        "admin_exists": admin_state,
+        "registration": (
+            "open" if admin_state is True
+            else "locked_until_first_admin" if admin_state is False
+            else "unknown"
+        ),
+        # True once the unique partial admin-slot index is in place. Operators
+        # can confirm this over HTTP before clearing the database.
+        "index_ready": bool(index_ready),
+    }
     return payload
 
 @app.post("/api/chat")
@@ -513,7 +653,10 @@ async def analyze_image(file: UploadFile = File(...), current_user: dict = Depen
         raise HTTPException(status_code=500, detail="AI Analysis failed to process the image.")
 
 @app.post("/register", response_model=UserResponse)
-async def register_user(user: UserCreate):
+async def register_user(
+    user: UserCreate,
+    x_admin_setup_token: Optional[str] = Header(default=None, alias=ADMIN_SETUP_HEADER),
+):
     normalized_username = user.username.strip().lower()
     if len(normalized_username) < 3:
         raise HTTPException(status_code=400, detail="Username must be at least 3 characters long.")
@@ -521,16 +664,44 @@ async def register_user(user: UserCreate):
         raise HTTPException(status_code=400, detail="Password must be at least 6 characters long.")
     if await users_collection.find_one({"username": {"$regex": f"^{re.escape(normalized_username)}$", "$options": "i"}}):
         raise HTTPException(status_code=400, detail="Username already registered")
-    
-    role = "admin" if await users_collection.count_documents({}) == 0 else "citizen"
-    
-    result = await users_collection.insert_one({
-        "username": user.username.strip(),
-        "hashed_password": get_password_hash(user.password),
-        "role": role,
-        "civic_score": 0
-    })
-    return fix_id(await users_collection.find_one({"_id": result.inserted_id}))
+
+    # While no administrator exists, registration is closed unless the caller
+    # proves possession of the one-time setup token. Once an administrator
+    # exists, the token is ignored and every new account is a citizen.
+    allow_admin_claim = False
+    if not await admin_exists():
+        if not ADMIN_SETUP_TOKEN:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "Initial administrator setup is not configured. "
+                    "Set ADMIN_SETUP_TOKEN in the backend environment."
+                ),
+            )
+        if not setup_token_matches(x_admin_setup_token):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "Initial administrator setup is locked. "
+                    "A valid setup token is required to create the first administrator."
+                ),
+            )
+        allow_admin_claim = True
+
+    try:
+        created = await create_user_record(
+            {
+                "username": user.username.strip(),
+                "hashed_password": get_password_hash(user.password),
+                "civic_score": 0,
+            },
+            allow_admin_claim=allow_admin_claim,
+        )
+    except DuplicateKeyError as exc:
+        if is_admin_slot_duplicate(exc):
+            raise HTTPException(status_code=409, detail="Registration conflict. Please try again.")
+        raise HTTPException(status_code=400, detail="Username already registered")
+    return fix_id(created)
 
 @app.post("/token", response_model=Token)
 async def login(form_data: OAuth2PasswordRequestForm = Depends()):
@@ -1023,6 +1194,12 @@ async def google_callback(request: Request, code: str = None, error: str = None,
             user.update(updates)
     else:
         # --- Create a brand-new Google account ---
+        # While no administrator exists, public account creation is locked so a
+        # stranger cannot claim the first-admin slot through Google. Once an
+        # admin exists, Google accounts are always citizens.
+        if not await admin_exists():
+            return frontend_error_redirect(request, "admin_setup_required")
+
         base_username = safe_username_candidate(email)
         username = base_username
         suffix = 1
@@ -1032,20 +1209,19 @@ async def google_callback(request: Request, code: str = None, error: str = None,
             suffix += 1
             username = f"{base_username}{suffix}"
 
-        role = "admin" if await users_collection.count_documents({}) == 0 else "citizen"
-        new_user = {
-            "username": username,
-            "display_name": google_display_name,   # Real name shown in the UI
-            "email": email,
-            # Random, unusable password hash. Google users must sign in with Google.
-            "hashed_password": get_password_hash(secrets.token_urlsafe(32)),
-            "password_login_enabled": False,
-            "role": role,
-            "civic_score": 0,
-            "oauth_provider": "google"
-        }
-        result = await users_collection.insert_one(new_user)
-        user = await users_collection.find_one({"_id": result.inserted_id})
+        user = await create_user_record(
+            {
+                "username": username,
+                "display_name": google_display_name,   # Real name shown in the UI
+                "email": email,
+                # Random, unusable password hash. Google users must sign in with Google.
+                "hashed_password": get_password_hash(secrets.token_urlsafe(32)),
+                "password_login_enabled": False,
+                "civic_score": 0,
+                "oauth_provider": "google"
+            },
+            allow_admin_claim=False,
+        )
 
     # --- Generate App JWT Token ---
     app_token = create_access_token(
